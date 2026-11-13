@@ -463,23 +463,33 @@ test('add_budget: the link the user opens must be the P2Flux checkout, with term
   assert.match(await tools(c, api(), async () => true).add_budget.run({ amount: '50', repeat: 'monthly' }), /open this link/)
 })
 
-test('site pass: shown when the 402 body offers one on the same https site; anything else is ignored', async () => {
-  const { passFrom } = await import('../src/pay.js')
+test('site pass and plans: shown when the 402 body offers them on the same https site; anything else is ignored', async () => {
+  const { passesFrom } = await import('../src/pay.js')
   const page = new URL('https://blog.example/post')
-  assert.deepEqual(passFrom(JSON.stringify({ pass: { url: 'https://blog.example/.well-known/x402/pass', price: '5', days: 30 } }), page), { url: 'https://blog.example/.well-known/x402/pass', price: '5.00', days: 30 })
+  assert.deepEqual(passesFrom(JSON.stringify({ pass: { url: 'https://blog.example/.well-known/x402/pass', price: '5', days: 30 } }), page), [{ url: 'https://blog.example/.well-known/x402/pass', price: '5.00', days: 30 }])
+  const plans = passesFrom(JSON.stringify({ plans: [{ name: 'Premier League <b>', url: 'https://blog.example/plans/pl', price: '9', days: 30 }, { name: 'All', url: 'https://blog.example/plans/all', price: '49', days: 30 }] }), page)
+  assert.deepEqual(plans.map((x) => [x.name, x.price]), [['Premier League b', '9.00'], ['All', '49.00']])
   for (const pass of [
     { url: 'https://evil.example/pass', price: '5', days: 30 },
     { url: 'http://blog.example/pass', price: '5', days: 30 },
     { url: 'https://blog.example/pass', price: 'free', days: 30 },
+    { url: 'https://blog.example/pass', price: '0', days: 30 },
     { url: 'https://blog.example/pass', price: '5', days: 9999 },
     { url: 'https://blog.example/pass', price: '5', days: 1.5 },
-  ]) assert.equal(passFrom(JSON.stringify({ pass }), page), null, JSON.stringify(pass))
-  assert.equal(passFrom('not json', page), null)
-  assert.equal(passFrom('{}', page), null)
+  ]) assert.deepEqual(passesFrom(JSON.stringify({ pass }), page), [], JSON.stringify(pass))
+  assert.deepEqual(passesFrom('not json', page), [])
+  assert.equal(passesFrom(JSON.stringify({ plans: Array.from({ length: 30 }, (_, i) => ({ url: `https://blog.example/p${i}`, price: '1', days: 1 })) }), page).length, 10)
   const c = cfg()
   const body = JSON.stringify({ pass: { url: 'https://blog.example/.well-known/x402/pass', price: '2', days: 30 } })
   const f = (async () => new Response(body, { status: 402, headers: { 'payment-required': b64({ x402Version: 2, resource: { url: 'https://blog.example/post' }, accepts: [offer()] }) } })) as typeof fetch
   const out = await tools(c, f).check_price.run({ url: 'https://blog.example/post' })
-  assert.match(out, /site pass: 2.00 USDC for 30 days/)
-  assert.match(out, /more than 40 pages/)
+  assert.match(out, /2.00 USDC for 30 days, worth it above ~40 pages/)
+})
+
+test('wallet_balance lists the sites with paid access and until when', async () => {
+  const { rememberAccess, activeAccess } = await import('../src/ledger.js')
+  const c = cfg()
+  rememberAccess(c, 'blog.example', 'A'.repeat(43), new Date(Date.now() + 5 * 86400_000).toISOString())
+  assert.deepEqual(activeAccess(c).map((a) => a.host), ['blog.example'])
+  assert.deepEqual(activeAccess(c, Date.now() + 6 * 86400_000), [])
 })

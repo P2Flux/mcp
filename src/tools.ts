@@ -1,6 +1,6 @@
 import { z } from 'zod'
 import { fromUnits, toUnits, type Config } from './config.js'
-import { entries, spentToday } from './ledger.js'
+import { activeAccess, entries, spentToday } from './ledger.js'
 import { checkPrice, plainText, quoteSite, readPaid, UNTRUSTED, withdrawPrepaid, type Ask } from './pay.js'
 import { account, usdcBalance, walletExists } from './wallet.js'
 
@@ -60,7 +60,8 @@ export function tools(config: Config, f: Fetch = fetch, ask?: Ask) {
       run: async () => {
         const { address } = account(config)
         const balance = await usdcBalance(config, address)
-        return [`Balance: ${fromUnits(balance)} USDC (${address}, ${config.network.label})`, `Spent in the last 24 hours: ${fromUnits(spentToday(entries(config)))} USDC`, limits(config)].join('\n')
+        const access = activeAccess(config).map((a) => `Paid access to ${a.host} until ${new Date(a.expires).toISOString().slice(0, 10)}`)
+        return [`Balance: ${fromUnits(balance)} USDC (${address}, ${config.network.label})`, `Spent in the last 24 hours: ${fromUnits(spentToday(entries(config)))} USDC`, limits(config), ...access].join('\n')
       },
     },
     find_paid_content: {
@@ -89,7 +90,10 @@ export function tools(config: Config, f: Fetch = fetch, ask?: Ask) {
         if (p.free) return 'This page is free to read.'
         return (
           `This page costs ${p.price} USDC.${p.prepaidPrice ? ` From a prepaid balance it costs ${p.prepaidPrice} USDC.` : p.prepaid ? ' It can also be paid from a prepaid balance.' : ''}` +
-          (p.pass ? `\nThe site also sells a site pass: ${p.pass.price} USDC for ${p.pass.days} days of every paid page there. Worth it when the user will read more than ${Math.floor(Number(p.pass.price) / Number(p.price))} pages on this site in that time; ask the user first, then buy it with read_paid on ${p.pass.url} (max_price ${p.pass.price}).` : '') +
+          (p.passes
+            ? '\nThe site also sells access for a period (no payment per page while it lasts; ask the user first, then buy with read_paid on its address and max_price = its price). The offers, as the site lists them:\n' +
+              quoteSite(p.passes.map((x) => `- ${x.name ? `${x.name}: ` : ''}${x.price} USDC for ${x.days} days, worth it above ~${Math.floor(Number(x.price) / Number(p.price))} pages in that time - ${x.url}`).join('\n'))
+            : '') +
           (p.says ? `\nWhat the site says it sells:\n${quoteSite(p.says)}` : '')
         )
       },
