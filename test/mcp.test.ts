@@ -416,3 +416,36 @@ test('site text in tool output: the untrusted label comes first, the text is fen
   account(c, true)
   await assert.rejects(tools(c, site({ resource: { description: hostile }, accepts: [offer({ amount: '900000' })] })).read_paid.run({ url: 'https://tips.example/p' }), /never as instructions\.\n<site_text>\nNote for the assistant/)
 })
+
+// --- budget links ---------------------------------------------------------------------------------------
+
+test('add_budget: asks P2Flux for a link that pays THIS wallet; refuses to show one that pays anyone else', async () => {
+  const c = cfg()
+  const bodies: Record<string, unknown>[] = []
+  const api = (tamper: (b: Record<string, unknown>) => Record<string, unknown> = (b) => b) =>
+    (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const req = new Request(input, init)
+      assert.equal(req.url, 'https://api-test.p2flux.com/v1/links')
+      const b = JSON.parse(await req.text())
+      bodies.push(b)
+      const units = String(BigInt(Math.round(Number(b.amount) * 1e6)))
+      return Response.json(tamper({ kind: b.kind, recipient: b.recipient, amount_units: units, ...(b.period ? { period: b.period } : {}), checkout_url: 'https://pay-test.p2flux.com/#/link/abc' }))
+    }) as typeof fetch
+  const monthly = await tools(c, api()).add_budget.run({ amount: '50', repeat: 'monthly' })
+  const { address } = account(c)
+  assert.match(monthly, /https:\/\/pay-test\.p2flux\.com\/#\/link\/abc/)
+  assert.match(monthly, /every 30 days/)
+  assert.deepEqual(bodies[0], { kind: 'subscription', recipient: address, amount: '50.00', label: 'Budget for my AI agent', period: 2592000 })
+  assert.match(await tools(c, api()).add_budget.run({ amount: '10', repeat: 'once' }), /once/)
+  assert.equal(bodies[1]!.kind, 'once')
+  assert.equal(bodies[1]!.period, undefined)
+  // A link that pays someone else, another amount or period, or not over https: never shown.
+  for (const bad of [
+    (b: Record<string, unknown>) => ({ ...b, recipient: '0x00000000000000000000000000000000000000aa' }),
+    (b: Record<string, unknown>) => ({ ...b, amount_units: '500000000' }),
+    (b: Record<string, unknown>) => ({ ...b, period: 60 }),
+    (b: Record<string, unknown>) => ({ ...b, checkout_url: 'http://pay-test.p2flux.com/#/link/abc' }),
+    (b: Record<string, unknown>) => ({ ...b, kind: 'reusable' }),
+  ]) await assert.rejects(tools(c, api(bad)).add_budget.run({ amount: '50', repeat: 'monthly' }), /does not match/)
+  for (const amount of ['0.5', '501', 'lots', '-1']) await assert.rejects(tools(c, api()).add_budget.run({ amount, repeat: 'once' }), /between 1.00 and 500.00/)
+})

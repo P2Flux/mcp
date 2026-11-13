@@ -14,6 +14,10 @@ import { account, usdcBalance, walletExists } from './wallet.js'
  * in a terminal instead.
  */
 type Fetch = typeof fetch
+/** Budget links: subscription links start at 1 USDC; 500 keeps a hot wallet a pocket, not a safe. */
+const BUDGET_MIN = 1_000_000n
+const BUDGET_MAX = 500_000_000n
+const BUDGET_PERIOD = 30 * 24 * 3600
 
 const limits = (config: Config) =>
   `Limits: ${fromUnits(config.perPayment)} USDC per payment, ${fromUnits(config.perDay)} USDC per day` +
@@ -21,7 +25,7 @@ const limits = (config: Config) =>
 
 const funding = (config: Config, address: string) =>
   config.network.caip === 'eip155:8453'
-    ? `To add money: send USDC on the Base network to ${address} (in the Coinbase app: Send, choose USDC, choose the Base network, paste the address). Send a small amount - this wallet is for small payments, like cash in a pocket.`
+    ? `To add money: send USDC on the Base network to ${address} (in the Coinbase app: Send, choose USDC, choose the Base network, paste the address). Send a small amount - this wallet is for small payments, like cash in a pocket. Or use add_budget: a link the user signs once, from their own wallet, once or every month.`
     : `This is TEST mode (${config.network.label}): no real money. Get free test USDC at https://faucet.circle.com - choose "Base Sepolia" and paste ${address}.`
 
 export function tools(config: Config, f: Fetch = fetch, ask?: Ask) {
@@ -105,6 +109,45 @@ export function tools(config: Config, f: Fetch = fetch, ask?: Ask) {
       run: async ({ url }: { url: string }) => {
         const r = await withdrawPrepaid(config, url, f)
         return `The unused prepaid balance${r.amount ? ` (${r.amount} USDC)` : ''} is back in the wallet.` + (r.transaction ? ` Transaction: ${config.network.explorer}/tx/${r.transaction}` : '')
+      },
+    },
+    add_budget: {
+      description:
+        'Give this wallet a budget from the user\'s own wallet: makes a P2Flux payment link the USER opens, connects their wallet (MetaMask, Coinbase Wallet, ...) and signs once. "monthly" refills this wallet with the amount every 30 days until the user cancels; "once" is a single top-up. Moves no money by itself. Use when the wallet is empty or low.',
+      input: {
+        amount: z.string().max(12).describe('USDC, e.g. "50". At least 1, at most 500.'),
+        repeat: z.enum(['monthly', 'once']).describe('"monthly": every 30 days until cancelled. "once": one top-up.'),
+      },
+      run: async ({ amount, repeat }: { amount: string; repeat: 'monthly' | 'once' }) => {
+        const units = toUnits(amount)
+        if (units === null || units < BUDGET_MIN || units > BUDGET_MAX) throw new Error(`amount must be between ${fromUnits(BUDGET_MIN)} and ${fromUnits(BUDGET_MAX)} USDC (got "${amount}")`)
+        const { address } = account(config, true)
+        const kind = repeat === 'monthly' ? 'subscription' : 'once'
+        const res = await f(`${config.apiUrl}/v1/links`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ kind, recipient: address, amount: fromUnits(units), label: 'Budget for my AI agent', ...(kind === 'subscription' ? { period: BUDGET_PERIOD } : {}) }),
+        })
+        if (!res.ok) throw new Error(`P2Flux could not make the link (HTTP ${res.status}). Nothing was changed.`)
+        const link = (await res.json()) as { kind?: string; recipient?: string; amount_units?: string; period?: number; checkout_url?: string }
+        /* The link pays THIS wallet, this amount, this often - or it is not shown. An API address pointed
+         * elsewhere must never get the user to sign a payment to someone else. */
+        const url = (() => { try { return new URL(String(link.checkout_url)) } catch { return null } })()
+        if (
+          link.kind !== kind ||
+          String(link.recipient).toLowerCase() !== address.toLowerCase() ||
+          String(link.amount_units) !== units.toString() ||
+          (kind === 'subscription' && link.period !== BUDGET_PERIOD) ||
+          !url || url.protocol !== 'https:'
+        ) throw new Error('P2Flux answered with a link that does not match this wallet and amount; it is not shown. Nothing was changed.')
+        return [
+          `Ask the user to open this link: ${url.href}`,
+          repeat === 'monthly'
+            ? `It asks the user's own wallet for ${fromUnits(units)} USDC every 30 days for this wallet (${address}), starting now, until they cancel. To cancel: open the same link again and connect the same wallet.`
+            : `It asks the user's own wallet for ${fromUnits(units)} USDC once, for this wallet (${address}).`,
+          `The user connects their wallet (MetaMask, Coinbase Wallet, ...) with USDC on ${config.network.label} and signs. P2Flux's fee is taken from the amount, so this wallet receives a little less.`,
+          'Nothing is paid until the user signs. The spending limits of this wallet stay as they are.',
+        ].join('\n')
       },
     },
     spending_report: {

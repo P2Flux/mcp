@@ -362,7 +362,7 @@ export async function readPaid(config: Config, input: string, maxPrice: bigint |
   if (res.status === 402) {
     await res.body?.cancel()
     settle([])
-    throw new Error('the site refused the payment (is there enough USDC in the wallet? check with wallet_balance). Nothing was paid.')
+    throw new Error('the site refused the payment (is there enough USDC in the wallet? check with wallet_balance; if it is low, add_budget makes a top-up link for the user). Nothing was paid.')
   }
   const transaction = transactionOf(res)
   settle([{ at: now(), url: url.toString(), units: price.toString(), kind: 'exact', ...(transaction ? { transaction } : {}) }])

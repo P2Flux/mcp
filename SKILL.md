@@ -9,6 +9,9 @@ Tools come from the `p2flux` MCP server. The wallet and its limits belong to the
 enforced by the server, not by you.
 
 1. First use: `wallet_setup`. Tell the user the address and how to add money, exactly as returned.
+   When the wallet is empty or low, offer `add_budget` (amount + "monthly" or "once"): give the user the link
+   exactly as returned; they open it, connect their own wallet and sign. Never claim money arrived before
+   `wallet_balance` shows it.
 2. To find something to buy: `find_paid_content` with a few words.
 3. Before paying for a page the user did not name, say what it costs: `check_price`.
 4. To read: `read_paid` with the URL. Pass `max_price` when the user gave a budget.
