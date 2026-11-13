@@ -366,7 +366,9 @@ export async function readPaid(config: Config, input: string, maxPrice: bigint |
   }
   const transaction = transactionOf(res)
   settle([{ at: now(), url: url.toString(), units: price.toString(), kind: 'exact', ...(transaction ? { transaction } : {}) }])
-  if (!res.ok) throw new Error(`paid ${fromUnits(price)} USDC, but the site answered HTTP ${res.status}`)
+  /* No receipt: the site did not say it collected. The signed payment can still be collected by this site
+   * until it expires, so it stays counted against the limits - but it is not reported as paid. */
+  if (!res.ok) throw new Error(transaction ? `paid ${fromUnits(price)} USDC, but the site answered HTTP ${res.status}` : `the site answered HTTP ${res.status} and did not confirm a payment (${fromUnits(price)} USDC was signed for this site only; it stays counted against the limits until it expires). Check the address and its parameters.`)
   return { text: toText(await bodyOf(res), res.headers.get('content-type') ?? ''), paid: fromUnits(price), how: 'per page', ...(transaction ? { transaction } : {}), ...accessOf(res) }
 }
 
