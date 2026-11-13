@@ -434,7 +434,7 @@ test('add_budget: the link the user opens must be the P2Flux checkout, with term
       if (tamper.terms) terms = tamper.terms(terms)
       const link = tok(terms)
       const checkout = `https://pay-test.p2flux.com/#/link/${link}`
-      return Response.json({ link, checkout_url: tamper.url ? tamper.url(checkout, link) : checkout, kind: b.kind, recipient: b.recipient, amount_units: terms.a })
+      return Response.json({ link, checkout_url: tamper.url ? tamper.url(checkout, link) : checkout })
     }) as typeof fetch
   const monthly = await tools(c, api()).add_budget.run({ amount: '50', repeat: 'monthly' })
   const { address } = account(c)
