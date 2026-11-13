@@ -15,7 +15,8 @@ export type Entry = {
   /** A reservation's own id: two reservations in one millisecond for one page are still two. */
   id?: string
   /** exact: a transaction hash. prepaid: a deposit is 'deposit', a page paid from the balance 'voucher', unused balance taken back 'refund'. */
-  kind: 'exact' | 'deposit' | 'voucher' | 'reserved' | 'refund'
+  /** `unconfirmed`: signed for a site that answered with an error and no receipt - it may still collect it, so it counts. */
+  kind: 'exact' | 'deposit' | 'voucher' | 'reserved' | 'refund' | 'unconfirmed'
   transaction?: string
 }
 

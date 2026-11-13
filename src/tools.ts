@@ -18,6 +18,12 @@ type Fetch = typeof fetch
 const BUDGET_MIN = 1_000_000n
 const BUDGET_MAX = 500_000_000n
 const BUDGET_PERIOD = 30 * 24 * 3600
+/** The terms inside a P2Flux link token (p2l1.k1.<base64url JSON>.<signature>) - read, not trusted: the checkout checks the signature. */
+const linkTerms = (token: string): { k?: string; r?: string; a?: string; c?: number; p?: number } | null => {
+  const m = /^p2l1\.k1\.([A-Za-z0-9_-]+)\.[0-9a-f]{64}$/.exec(token)
+  if (!m) return null
+  try { return JSON.parse(Buffer.from(m[1]!, 'base64url').toString('utf8')) } catch { return null }
+}
 
 const limits = (config: Config) =>
   `Limits: ${fromUnits(config.perPayment)} USDC per payment, ${fromUnits(config.perDay)} USDC per day` +
@@ -123,28 +129,34 @@ export function tools(config: Config, f: Fetch = fetch, ask?: Ask) {
         if (units === null || units < BUDGET_MIN || units > BUDGET_MAX) throw new Error(`amount must be between ${fromUnits(BUDGET_MIN)} and ${fromUnits(BUDGET_MAX)} USDC (got "${amount}")`)
         const { address } = account(config, true)
         const kind = repeat === 'monthly' ? 'subscription' : 'once'
+        // A web page can talk the assistant into this call: the person confirms the amount in their own app, when it can ask.
+        const okd = ask ? await ask(`Make a link that asks your own wallet for ${fromUnits(units)} USDC ${repeat === 'monthly' ? 'every 30 days' : 'once'} for this AI agent's wallet? Nothing is paid until you sign it.`) : null
+        if (okd === false) throw new Error('The user declined. No link was made.')
         const res = await f(`${config.apiUrl}/v1/links`, {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ kind, recipient: address, amount: fromUnits(units), label: 'Budget for my AI agent', ...(kind === 'subscription' ? { period: BUDGET_PERIOD } : {}) }),
         })
         if (!res.ok) throw new Error(`P2Flux could not make the link (HTTP ${res.status}). Nothing was changed.`)
-        const link = (await res.json()) as { kind?: string; recipient?: string; amount_units?: string; period?: number; checkout_url?: string }
-        /* The link pays THIS wallet, this amount, this often - or it is not shown. An API address pointed
-         * elsewhere must never get the user to sign a payment to someone else. */
+        const link = (await res.json()) as { link?: string; checkout_url?: string }
+        /* What the user opens is checked, not what the API says about it: the P2Flux checkout of this network,
+         * opening exactly this link, whose own terms pay THIS wallet, this amount, this often, on this chain. An API
+         * address pointed elsewhere must never get the user to sign a payment to someone else. */
         const url = (() => { try { return new URL(String(link.checkout_url)) } catch { return null } })()
+        const terms = linkTerms(String(link.link))
         if (
-          link.kind !== kind ||
-          String(link.recipient).toLowerCase() !== address.toLowerCase() ||
-          String(link.amount_units) !== units.toString() ||
-          (kind === 'subscription' && link.period !== BUDGET_PERIOD) ||
-          !url || url.protocol !== 'https:'
-        ) throw new Error('P2Flux answered with a link that does not match this wallet and amount; it is not shown. Nothing was changed.')
+          !url || url.origin !== new URL(config.payUrl).origin || url.hash !== `#/link/${link.link}` || !terms ||
+          terms.k !== (kind === 'subscription' ? 's' : 'o') ||
+          String(terms.r).toLowerCase() !== address.toLowerCase() ||
+          String(terms.a) !== units.toString() ||
+          terms.c !== config.network.chain.id ||
+          (kind === 'subscription' ? terms.p !== BUDGET_PERIOD : terms.p !== undefined)
+        ) throw new Error('P2Flux answered with a link that does not match this wallet, amount and network; it is not shown. Nothing was changed.')
         return [
           `Ask the user to open this link: ${url.href}`,
           repeat === 'monthly'
             ? `It asks the user's own wallet for ${fromUnits(units)} USDC every 30 days for this wallet (${address}), starting now, until they cancel. To cancel: open the same link again and connect the same wallet.`
-            : `It asks the user's own wallet for ${fromUnits(units)} USDC once, for this wallet (${address}).`,
+            : `It asks the user's own wallet for ${fromUnits(units)} USDC once, for this wallet (${address}). The link works for 7 days.`,
           `The user connects their wallet (MetaMask, Coinbase Wallet, ...) with USDC on ${config.network.label} and signs. P2Flux's fee is taken from the amount, so this wallet receives a little less.`,
           'Nothing is paid until the user signs. The spending limits of this wallet stay as they are.',
         ].join('\n')
@@ -157,7 +169,7 @@ export function tools(config: Config, f: Fetch = fetch, ask?: Ask) {
         const list = entries(config).filter((e) => e.kind !== 'reserved')
         if (!list.length) return 'Nothing was paid yet.'
         const total = list.filter((e) => e.kind !== 'voucher' && e.kind !== 'refund').reduce((s, e) => s + BigInt(e.units), 0n)
-        const label = { exact: 'paid', deposit: 'prepaid deposit', voucher: 'from prepaid balance', refund: 'prepaid balance returned to the wallet', reserved: '' }
+        const label = { exact: 'paid', deposit: 'prepaid deposit', voucher: 'from prepaid balance', refund: 'prepaid balance returned to the wallet', reserved: '', unconfirmed: 'signed, site answered an error (not confirmed)' }
         return [
           `Total that left the wallet: ${fromUnits(total)} USDC. Last 24 hours: ${fromUnits(spentToday(entries(config)))} USDC.`,
           ...list.slice(-50).reverse().map((e) => `${new Date(e.at).toISOString().slice(0, 16).replace('T', ' ')}  ${fromUnits(BigInt(e.units))} USDC  ${label[e.kind]}  ${e.url}`),

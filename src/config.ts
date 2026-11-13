@@ -14,8 +14,8 @@ export const fromUnits = (units: bigint): string => {
 }
 
 const NETWORKS = {
-  test: { chain: baseSepolia, caip: 'eip155:84532', usdc: '0x036CbD53842c5426634e7929541eC2318f3dCF7e', api: 'https://api-test.p2flux.com', explorer: 'https://sepolia.basescan.org', label: 'Base Sepolia (test money)' },
-  live: { chain: base, caip: 'eip155:8453', usdc: '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913', api: 'https://api.p2flux.com', explorer: 'https://basescan.org', label: 'Base (real USDC)' },
+  test: { chain: baseSepolia, caip: 'eip155:84532', usdc: '0x036CbD53842c5426634e7929541eC2318f3dCF7e', api: 'https://api-test.p2flux.com', pay: 'https://pay-test.p2flux.com', explorer: 'https://sepolia.basescan.org', label: 'Base Sepolia (test money)' },
+  live: { chain: base, caip: 'eip155:8453', usdc: '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913', api: 'https://api.p2flux.com', pay: 'https://pay.p2flux.com', explorer: 'https://basescan.org', label: 'Base (real USDC)' },
 } as const
 
 export type Config = ReturnType<typeof loadConfig>
@@ -60,5 +60,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
     maxPrepaid: (env.P2FLUX_MAX_PREPAID ?? '').trim() === '0' ? 0n : limit('P2FLUX_MAX_PREPAID', '1', '100'),
     rpcUrl: endpoint('P2FLUX_RPC_URL', env.P2FLUX_RPC_URL) ?? undefined,
     apiUrl: endpoint('P2FLUX_API_URL', env.P2FLUX_API_URL) ?? network.api,
+    /** The only checkout a budget link may open (add_budget). */
+    payUrl: endpoint('P2FLUX_PAY_URL', env.P2FLUX_PAY_URL) ?? network.pay,
   }
 }

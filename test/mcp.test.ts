@@ -419,33 +419,46 @@ test('site text in tool output: the untrusted label comes first, the text is fen
 
 // --- budget links ---------------------------------------------------------------------------------------
 
-test('add_budget: asks P2Flux for a link that pays THIS wallet; refuses to show one that pays anyone else', async () => {
+test('add_budget: the link the user opens must be the P2Flux checkout, with terms that pay THIS wallet - else nothing is shown', async () => {
   const c = cfg()
   const bodies: Record<string, unknown>[] = []
-  const api = (tamper: (b: Record<string, unknown>) => Record<string, unknown> = (b) => b) =>
+  const tok = (t: Record<string, unknown>) => `p2l1.k1.${Buffer.from(JSON.stringify(t)).toString('base64url')}.${'ab'.repeat(32)}`
+  type Tamper = { terms?: (t: Record<string, unknown>) => Record<string, unknown>; url?: (u: string, token: string) => string }
+  const api = (tamper: Tamper = {}) =>
     (async (input: RequestInfo | URL, init?: RequestInit) => {
       const req = new Request(input, init)
       assert.equal(req.url, 'https://api-test.p2flux.com/v1/links')
       const b = JSON.parse(await req.text())
       bodies.push(b)
-      const units = String(BigInt(Math.round(Number(b.amount) * 1e6)))
-      return Response.json(tamper({ kind: b.kind, recipient: b.recipient, amount_units: units, ...(b.period ? { period: b.period } : {}), checkout_url: 'https://pay-test.p2flux.com/#/link/abc' }))
+      let terms: Record<string, unknown> = { v: 1, c: 84532, k: b.kind === 'subscription' ? 's' : 'o', r: b.recipient.toLowerCase(), a: String(BigInt(Math.round(Number(b.amount) * 1e6))), ...(b.period ? { p: b.period } : {}) }
+      if (tamper.terms) terms = tamper.terms(terms)
+      const link = tok(terms)
+      const checkout = `https://pay-test.p2flux.com/#/link/${link}`
+      return Response.json({ link, checkout_url: tamper.url ? tamper.url(checkout, link) : checkout, kind: b.kind, recipient: b.recipient, amount_units: terms.a })
     }) as typeof fetch
   const monthly = await tools(c, api()).add_budget.run({ amount: '50', repeat: 'monthly' })
   const { address } = account(c)
-  assert.match(monthly, /https:\/\/pay-test\.p2flux\.com\/#\/link\/abc/)
+  assert.match(monthly, /^Ask the user to open this link: https:\/\/pay-test\.p2flux\.com\/#\/link\/p2l1\.k1\./)
   assert.match(monthly, /every 30 days/)
   assert.deepEqual(bodies[0], { kind: 'subscription', recipient: address, amount: '50.00', label: 'Budget for my AI agent', period: 2592000 })
-  assert.match(await tools(c, api()).add_budget.run({ amount: '10', repeat: 'once' }), /once/)
-  assert.equal(bodies[1]!.kind, 'once')
+  assert.match(await tools(c, api()).add_budget.run({ amount: '10', repeat: 'once' }), /once.*7 days/)
   assert.equal(bodies[1]!.period, undefined)
-  // A link that pays someone else, another amount or period, or not over https: never shown.
-  for (const bad of [
-    (b: Record<string, unknown>) => ({ ...b, recipient: '0x00000000000000000000000000000000000000aa' }),
-    (b: Record<string, unknown>) => ({ ...b, amount_units: '500000000' }),
-    (b: Record<string, unknown>) => ({ ...b, period: 60 }),
-    (b: Record<string, unknown>) => ({ ...b, checkout_url: 'http://pay-test.p2flux.com/#/link/abc' }),
-    (b: Record<string, unknown>) => ({ ...b, kind: 'reusable' }),
-  ]) await assert.rejects(tools(c, api(bad)).add_budget.run({ amount: '50', repeat: 'monthly' }), /does not match/)
+  const bad: Tamper[] = [
+    { terms: (t) => ({ ...t, r: '0x00000000000000000000000000000000000000aa' }) },
+    { terms: (t) => ({ ...t, a: '500000000' }) },
+    { terms: (t) => ({ ...t, p: 60 }) },
+    { terms: (t) => ({ ...t, c: 8453 }) },
+    { terms: (t) => ({ ...t, k: 'r' }) },
+    { url: (u) => u.replace('https://pay-test.p2flux.com', 'https://pay-evil.example') },
+    { url: (u) => u.replace('https://', 'http://') },
+    { url: (u, link) => u.replace(link, link.replace(/\.[0-9a-f]{64}$/, '.' + 'cd'.repeat(32))) },
+    { url: () => 'not a url' },
+  ]
+  for (const t of bad) await assert.rejects(tools(c, api(t)).add_budget.run({ amount: '50', repeat: 'monthly' }), /does not match/)
   for (const amount of ['0.5', '501', 'lots', '-1']) await assert.rejects(tools(c, api()).add_budget.run({ amount, repeat: 'once' }), /between 1.00 and 500.00/)
+  // The person says no in their own app: no link is even asked for.
+  const before = bodies.length
+  await assert.rejects(tools(c, api(), async () => false).add_budget.run({ amount: '50', repeat: 'monthly' }), /declined/)
+  assert.equal(bodies.length, before)
+  assert.match(await tools(c, api(), async () => true).add_budget.run({ amount: '50', repeat: 'monthly' }), /open this link/)
 })
