@@ -462,3 +462,24 @@ test('add_budget: the link the user opens must be the P2Flux checkout, with term
   assert.equal(bodies.length, before)
   assert.match(await tools(c, api(), async () => true).add_budget.run({ amount: '50', repeat: 'monthly' }), /open this link/)
 })
+
+test('site pass: shown when the 402 body offers one on the same https site; anything else is ignored', async () => {
+  const { passFrom } = await import('../src/pay.js')
+  const page = new URL('https://blog.example/post')
+  assert.deepEqual(passFrom(JSON.stringify({ pass: { url: 'https://blog.example/.well-known/x402/pass', price: '5', days: 30 } }), page), { url: 'https://blog.example/.well-known/x402/pass', price: '5.00', days: 30 })
+  for (const pass of [
+    { url: 'https://evil.example/pass', price: '5', days: 30 },
+    { url: 'http://blog.example/pass', price: '5', days: 30 },
+    { url: 'https://blog.example/pass', price: 'free', days: 30 },
+    { url: 'https://blog.example/pass', price: '5', days: 9999 },
+    { url: 'https://blog.example/pass', price: '5', days: 1.5 },
+  ]) assert.equal(passFrom(JSON.stringify({ pass }), page), null, JSON.stringify(pass))
+  assert.equal(passFrom('not json', page), null)
+  assert.equal(passFrom('{}', page), null)
+  const c = cfg()
+  const body = JSON.stringify({ pass: { url: 'https://blog.example/.well-known/x402/pass', price: '2', days: 30 } })
+  const f = (async () => new Response(body, { status: 402, headers: { 'payment-required': b64({ x402Version: 2, resource: { url: 'https://blog.example/post' }, accepts: [offer()] }) } })) as typeof fetch
+  const out = await tools(c, f).check_price.run({ url: 'https://blog.example/post' })
+  assert.match(out, /site pass: 2.00 USDC for 30 days/)
+  assert.match(out, /more than 40 pages/)
+})

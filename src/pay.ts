@@ -4,7 +4,7 @@ import { x402Client, wrapFetchWithPayment } from '@x402/fetch'
 import { ExactEvmScheme, toClientEvmSigner } from '@x402/evm'
 import { BatchSettlementEvmScheme } from '@x402/evm/batch-settlement/client'
 import { FileClientChannelStorage } from '@x402/evm/batch-settlement/client/file-storage'
-import { fromUnits, type Config } from './config.js'
+import { fromUnits, toUnits, type Config } from './config.js'
 import { accessTokens, entries, refusal, rememberAccess, reserve, spentToday, type Entry } from './ledger.js'
 import { account, chainClient } from './wallet.js'
 
@@ -167,7 +167,8 @@ export function offerText(header: string | null): string | undefined {
 }
 
 /** `price` is per page (on chain); `prepaidPrice`, when lower, what a page costs from a prepaid balance. */
-export type Price = { free: true } | { free: false; price: string; prepaid: boolean; prepaidPrice?: string; offers: Offer[]; says?: string }
+export type Pass = { url: string; price: string; days: number }
+export type Price = { free: true } | { free: false; price: string; prepaid: boolean; prepaidPrice?: string; offers: Offer[]; says?: string; pass?: Pass }
 
 /** What a URL costs. Pays nothing. */
 export async function checkPrice(config: Config, input: string, f: Fetch = fetch): Promise<Price> {
@@ -178,13 +179,31 @@ export async function checkPrice(config: Config, input: string, f: Fetch = fetch
     if (res.ok) return { free: true }
     throw new Error(`the site answered HTTP ${res.status}`)
   }
-  await res.body?.cancel()
+  const pass = passFrom(await res.text().catch(() => ''), url)
   const offers = offersFrom(config, res.headers.get('payment-required'))
   const exact = offers.find((o) => o.scheme === 'exact')
   if (!exact) throw new Error(`this page asks for payment, but not in USDC on ${config.network.label} - it cannot be paid from this wallet`)
   const says = offerText(res.headers.get('payment-required'))
   const batch = prepaidOffer(offers, exact.units)
-  return { free: false, price: fromUnits(exact.units), prepaid: !!batch, ...(batch && batch.units < exact.units ? { prepaidPrice: fromUnits(batch.units) } : {}), offers, ...(says ? { says } : {}) }
+  return { free: false, price: fromUnits(exact.units), prepaid: !!batch, ...(batch && batch.units < exact.units ? { prepaidPrice: fromUnits(batch.units) } : {}), offers, ...(says ? { says } : {}), ...(pass ? { pass } : {}) }
+}
+
+/**
+ * A site pass the 402 body offers (P2Flux Agent Paywall: one payment, the whole site for some days). Only on
+ * the same https site, a plain price and a sane number of days - anything else from a stranger is ignored.
+ */
+export function passFrom(body: string, page: URL): Pass | null {
+  if (body.length > 64_000) return null
+  try {
+    const p = (JSON.parse(body) as { pass?: { url?: unknown; price?: unknown; days?: unknown } }).pass
+    const url = new URL(String(p?.url))
+    const price = String(p?.price)
+    const days = Number(p?.days)
+    if (url.protocol !== 'https:' || url.host !== page.host || toUnits(price) === null || !Number.isInteger(days) || days < 1 || days > 365) return null
+    return { url: url.href, price: fromUnits(toUnits(price)!), days }
+  } catch {
+    return null
+  }
 }
 
 /**

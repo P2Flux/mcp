@@ -87,7 +87,11 @@ export function tools(config: Config, f: Fetch = fetch, ask?: Ask) {
       run: async ({ url }: { url: string }) => {
         const p = await checkPrice(config, url, f)
         if (p.free) return 'This page is free to read.'
-        return `This page costs ${p.price} USDC.${p.prepaidPrice ? ` From a prepaid balance it costs ${p.prepaidPrice} USDC.` : p.prepaid ? ' It can also be paid from a prepaid balance.' : ''}` + (p.says ? `\nWhat the site says it sells:\n${quoteSite(p.says)}` : '')
+        return (
+          `This page costs ${p.price} USDC.${p.prepaidPrice ? ` From a prepaid balance it costs ${p.prepaidPrice} USDC.` : p.prepaid ? ' It can also be paid from a prepaid balance.' : ''}` +
+          (p.pass ? `\nThe site also sells a site pass: ${p.pass.price} USDC for ${p.pass.days} days of every paid page there. Worth it when the user will read more than ${Math.floor(Number(p.pass.price) / Number(p.price))} pages on this site in that time; ask the user first, then buy it with read_paid on ${p.pass.url} (max_price ${p.pass.price}).` : '') +
+          (p.says ? `\nWhat the site says it sells:\n${quoteSite(p.says)}` : '')
+        )
       },
     },
     read_paid: {
