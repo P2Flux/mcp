@@ -139,7 +139,7 @@ const server = createServer(async (req, res) => {
             if (!bounded(body))
                 return json(res, 400, { jsonrpc: '2.0', error: { code: -32600, message: 'Request too large.' }, id: null });
             // Stateless: nothing about a conversation is kept here but the payment requests, found by their id.
-            const mcp = new McpServer({ name: 'p2flux', version: '0.4.0' });
+            const mcp = new McpServer({ name: 'p2flux', version: '0.4.1' });
             for (const [name, tool] of Object.entries(remoteTools(addressOf(req)))) {
                 mcp.registerTool(name, { description: tool.description, inputSchema: tool.input }, (async (args) => {
                     try {
