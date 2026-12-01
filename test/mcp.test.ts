@@ -483,7 +483,8 @@ test('site pass and plans: shown when the 402 body offers them on the same https
   const body = JSON.stringify({ pass: { url: 'https://blog.example/.well-known/x402/pass', price: '2', days: 30 } })
   const f = (async () => new Response(body, { status: 402, headers: { 'payment-required': b64({ x402Version: 2, resource: { url: 'https://blog.example/post' }, accepts: [offer()] }) } })) as typeof fetch
   const out = await tools(c, f).check_price.run({ url: 'https://blog.example/post' })
-  assert.match(out, /2.00 USDC for 30 days, worth it above ~40 pages/)
+  assert.match(out, /pays off when the user reads more pages in its period than its price divided by 0\.05 USDC/)
+  assert.match(out, /<site_text>\n- 2\.00 USDC for 30 days - https:\/\/blog\.example\/\.well-known\/x402\/pass\n<\/site_text>/)
 })
 
 test('wallet_balance lists the sites with paid access and until when', async () => {
@@ -522,4 +523,17 @@ test('find_paid_content: a sample\'s summary (the seller\'s preview) is shown un
   assert.ok(lines[i + 1]!.length <= 404)
   assert.match(lines[i + 2]!, /Bread/, 'no summary line for a summary that is not text')
   assert.equal(out.split('</site_text>').length, 2)
+})
+
+test('check_price reads at most MAX_BODY of a 402 body: a site streaming without end is cut off, not held in memory', async () => {
+  const c = cfg()
+  let sent = 0
+  const endless = new ReadableStream<Uint8Array>({ pull(ctl) { sent += 65536; ctl.enqueue(new Uint8Array(65536).fill(32)); if (sent > 64 * 1024 * 1024) ctl.close() } })
+  const f = (async () => new Response(endless, { status: 402, headers: { 'payment-required': b64({ x402Version: 2, resource: { url: 'https://tips.example/p' }, accepts: [offer()] }) } })) as unknown as typeof fetch
+  assert.match(await tools(c, f).check_price.run({ url: 'https://tips.example/p' }), /This page costs 0\.05 USDC/)
+  assert.ok(sent < 4 * 1024 * 1024, `read ${sent} bytes`)
+})
+
+test('site text loses invisible characters: zero-width and direction marks never reach the assistant', () => {
+  assert.equal(plainText('a\u200bb\u202ec\u2066d\u0085e', 50), 'a b c d e')
 })

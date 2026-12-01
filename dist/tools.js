@@ -81,8 +81,9 @@ export function tools(config, f = fetch, ask) {
                     return 'This page is free to read.';
                 return (`This page costs ${p.price} USDC.${p.prepaidPrice ? ` From a prepaid balance it costs ${p.prepaidPrice} USDC.` : p.prepaid ? ' It can also be paid from a prepaid balance.' : ''}` +
                     (p.passes
-                        ? '\nThe site also sells access for a period (no payment per page while it lasts; ask the user first, then buy with read_paid on its address and max_price = its price). The offers, as the site lists them:\n' +
-                            quoteSite(p.passes.map((x) => `- ${x.name ? `${x.name}: ` : ''}${x.price} USDC for ${x.days} days, worth it above ~${Math.floor(Number(x.price) / Number(p.price))} pages in that time - ${x.url}`).join('\n'))
+                        ? '\nThe site also sells access for a period (no payment per page while it lasts; ask the user first, then buy with read_paid on its address and max_price = its price). ' +
+                            `Each offer pays off when the user reads more pages in its period than its price divided by ${p.price} USDC. The offers, as the site lists them:\n` +
+                            quoteSite(p.passes.map((x) => `- ${x.name ? `${x.name}: ` : ''}${x.price} USDC for ${x.days} days - ${x.url}`).join('\n'))
                         : '') +
                     (p.says ? `\nWhat the site says it sells:\n${quoteSite(p.says)}` : '') +
                     (p.preview ? `\nThe site's preview of this page (before paying):\n${quoteSite([p.preview.title, p.preview.summary].filter(Boolean).join('\n'))}` : ''));
