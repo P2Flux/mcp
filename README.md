@@ -64,6 +64,8 @@ Smithery and on Glama.
   at the price people pay for it. The site answers with an access token, which is kept on
   your computer for that site only and sent back to it, so later pages there are read without paying
   until it expires. `check_price` shows what the site says a payment buys.
+- Before paying, `check_price` also shows the site's preview of the page when it gives one (a title and a
+  short summary, e.g. from P2Flux Agent Paywall), and `find_paid_content` shows it under each page found.
 - The key is in one file only you can read. It is never sent anywhere, and no tool can reveal it -
   so nothing an assistant reads on the web can talk it into giving the key away. To move the wallet
   elsewhere, run `npx -p @p2flux/mcp p2flux-mcp export-key` in a terminal yourself.

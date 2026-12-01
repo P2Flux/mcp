@@ -1,6 +1,6 @@
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { fromUnits, toUnits } from '../config.js';
-import { MAX_TEXT, offerText, offersFrom, quoteSite, toText } from '../pay.js';
+import { MAX_TEXT, offerText, offersFrom, previewFrom, quoteSite, toText } from '../pay.js';
 import { ACCESS_TOKEN } from '../ledger.js';
 /**
  * Paying from an assistant that runs on someone else's computer (ChatGPT, claude.ai): there is no
@@ -115,7 +115,8 @@ export function createRemote(deps) {
         if (!same(named, requirement.payTo))
             throw new Error('this site is not paid through P2Flux; it cannot be paid here');
         const says = offerText(header);
-        return { free: false, units: exact.units, requirement, resource: doc.resource ?? { url }, ...(says ? { says } : {}) };
+        const preview = previewFrom(String(res.body ?? ''));
+        return { free: false, units: exact.units, requirement, resource: doc.resource ?? { url }, ...(says ? { says } : {}), ...(preview ? { preview } : {}) };
     }
     return {
         async price(url, tokens) {
@@ -123,7 +124,9 @@ export function createRemote(deps) {
             const o = await offerOf(url, null, t);
             if (o.free)
                 return t.length ? 'This page can be read without paying (with the access tokens given).' : 'This page is free to read.';
-            return `This page costs ${fromUnits(o.units)} USDC.` + (o.says ? `\nWhat the site says it sells:\n${quoteSite(o.says)}` : '');
+            return (`This page costs ${fromUnits(o.units)} USDC.` +
+                (o.says ? `\nWhat the site says it sells:\n${quoteSite(o.says)}` : '') +
+                (o.preview ? `\nThe site's preview of this page (before paying):\n${quoteSite([o.preview.title, o.preview.summary].filter(Boolean).join('\n'))}` : ''));
         },
         /** Open a payment request for the person to approve. */
         async request(url, maxPrice, owner = '', tokens) {

@@ -4,7 +4,7 @@ import { x402Client, wrapFetchWithPayment } from '@x402/fetch';
 import { ExactEvmScheme, toClientEvmSigner } from '@x402/evm';
 import { BatchSettlementEvmScheme } from '@x402/evm/batch-settlement/client';
 import { FileClientChannelStorage } from '@x402/evm/batch-settlement/client/file-storage';
-import { fromUnits } from './config.js';
+import { fromUnits, toUnits } from './config.js';
 import { accessTokens, entries, refusal, rememberAccess, reserve, spentToday } from './ledger.js';
 import { account, chainClient } from './wallet.js';
 /**
@@ -176,14 +176,68 @@ export async function checkPrice(config, input, f = fetch) {
             return { free: true };
         throw new Error(`the site answered HTTP ${res.status}`);
     }
-    await res.body?.cancel();
+    const body = await res.text().catch(() => '');
+    const passes = passesFrom(body, url);
+    const preview = previewFrom(body);
     const offers = offersFrom(config, res.headers.get('payment-required'));
     const exact = offers.find((o) => o.scheme === 'exact');
     if (!exact)
         throw new Error(`this page asks for payment, but not in USDC on ${config.network.label} - it cannot be paid from this wallet`);
     const says = offerText(res.headers.get('payment-required'));
     const batch = prepaidOffer(offers, exact.units);
-    return { free: false, price: fromUnits(exact.units), prepaid: !!batch, ...(batch && batch.units < exact.units ? { prepaidPrice: fromUnits(batch.units) } : {}), offers, ...(says ? { says } : {}) };
+    return { free: false, price: fromUnits(exact.units), prepaid: !!batch, ...(batch && batch.units < exact.units ? { prepaidPrice: fromUnits(batch.units) } : {}), offers, ...(says ? { says } : {}), ...(passes.length ? { passes } : {}), ...(preview ? { preview } : {}) };
+}
+/** The title and short summary a seller shows before payment (402 body `preview`, P2Flux Agent Paywall): a stranger's words, clipped. */
+export function previewFrom(body) {
+    if (body.length > 64_000)
+        return undefined;
+    let p;
+    try {
+        p = JSON.parse(body)?.preview;
+    }
+    catch {
+        return undefined;
+    }
+    if (!p || typeof p !== 'object')
+        return undefined;
+    const { title, summary } = p;
+    const t = typeof title === 'string' ? plainText(title, 120) : '';
+    const s = typeof summary === 'string' ? plainText(summary, 400) : '';
+    return t || s ? { ...(t ? { title: t } : {}), ...(s ? { summary: s } : {}) } : undefined;
+}
+/**
+ * Periods of access the 402 body offers: `pass` (P2Flux Agent Paywall: the whole site for some days) and
+ * `plans` (a seller's plans, e.g. one league for 30 days), at most 10. Only on the same https site, with a
+ * plain price and 1-365 days - anything else from a stranger is dropped.
+ */
+export function passesFrom(body, page) {
+    if (body.length > 64_000)
+        return [];
+    let parsed;
+    try {
+        parsed = JSON.parse(body);
+    }
+    catch {
+        return [];
+    }
+    const raw = [parsed?.pass, ...(Array.isArray(parsed?.plans) ? parsed.plans.slice(0, 10) : [])].filter(Boolean);
+    const out = [];
+    for (const p of raw) {
+        let url;
+        try {
+            url = new URL(String(p.url));
+        }
+        catch {
+            continue;
+        }
+        const units = toUnits(String(p.price));
+        const days = Number(p.days);
+        if (url.protocol !== 'https:' || url.host !== page.host || units === null || units === 0n || !Number.isInteger(days) || days < 1 || days > 365)
+            continue;
+        const name = typeof p.name === 'string' ? p.name.replace(/[^\p{L}\p{N} .,:;()&+\-/]/gu, '').trim().slice(0, 60) : '';
+        out.push({ url: url.href, price: fromUnits(units), days, ...(name ? { name } : {}) });
+    }
+    return out;
 }
 /**
  * The deposit multiplier for one payment. The library deposits the seller's minimum (P2Flux: 1 USDC)
@@ -349,12 +403,15 @@ export async function readPaid(config, input, maxPrice, f = fetch, now = Date.no
     if (res.status === 402) {
         await res.body?.cancel();
         settle([]);
-        throw new Error('the site refused the payment (is there enough USDC in the wallet? check with wallet_balance). Nothing was paid.');
+        throw new Error('the site refused the payment (is there enough USDC in the wallet? check with wallet_balance; if it is low, add_budget makes a top-up link for the user). Nothing was paid.');
     }
     const transaction = transactionOf(res);
-    settle([{ at: now(), url: url.toString(), units: price.toString(), kind: 'exact', ...(transaction ? { transaction } : {}) }]);
+    /* An error with no receipt: the site did not say it collected, but it holds a signed payment it could still
+     * collect - so it counts against the daily limit, and is listed as unconfirmed, not as paid. */
+    const unconfirmed = !res.ok && !transaction;
+    settle([{ at: now(), url: url.toString(), units: price.toString(), kind: unconfirmed ? 'unconfirmed' : 'exact', ...(transaction ? { transaction } : {}) }]);
     if (!res.ok)
-        throw new Error(`paid ${fromUnits(price)} USDC, but the site answered HTTP ${res.status}`);
+        throw new Error(unconfirmed ? `the site answered HTTP ${res.status} and did not confirm a payment. ${fromUnits(price)} USDC was signed for this site only and counts against the daily limit for 24 hours, in case it collects it. Check the address and its parameters.` : `paid ${fromUnits(price)} USDC, but the site answered HTTP ${res.status}`);
     return { text: toText(await bodyOf(res), res.headers.get('content-type') ?? ''), paid: fromUnits(price), how: 'per page', ...(transaction ? { transaction } : {}), ...accessOf(res) };
 }
 /**

@@ -70,12 +70,12 @@ export function tools(config: Config, f: Fetch = fetch, ask?: Ask) {
       run: async ({ query }: { query: string }) => {
         const res = await f(`${config.apiUrl}/x402/directory?q=${encodeURIComponent(query)}&limit=20`)
         if (!res.ok) throw new Error(`the directory answered HTTP ${res.status}`)
-        const { sites } = (await res.json()) as { sites: { site: string; name: string; description: string; price: string; samples: { title: string; url: string; price: string }[] }[] }
+        const { sites } = (await res.json()) as { sites: { site: string; name: string; description: string; price: string; samples: { title: string; url: string; price: string; summary?: unknown }[] }[] }
         if (!sites.length) return `No sites found for "${query}".`
         const clip = plainText
         return quoteSite([
           ...sites.map((s) =>
-            [`- ${clip(s.name, 120)} - ${clip(s.site, 300)} - ${clip(s.price, 12)} USDC per page`, s.description ? `  ${clip(s.description, 300)}` : '', ...s.samples.slice(0, 5).map((p) => `  * ${clip(p.title, 160)} (${clip(p.price, 12)} USDC): ${clip(p.url, 500)}`)]
+            [`- ${clip(s.name, 120)} - ${clip(s.site, 300)} - ${clip(s.price, 12)} USDC per page`, s.description ? `  ${clip(s.description, 300)}` : '', ...s.samples.slice(0, 5).flatMap((p) => [`  * ${clip(p.title, 160)} (${clip(p.price, 12)} USDC): ${clip(p.url, 500)}`, typeof p.summary === 'string' && p.summary.trim() ? `    ${clip(p.summary, 400)}` : ''])]
               .filter(Boolean)
               .join('\n'),
           ),
@@ -94,7 +94,8 @@ export function tools(config: Config, f: Fetch = fetch, ask?: Ask) {
             ? '\nThe site also sells access for a period (no payment per page while it lasts; ask the user first, then buy with read_paid on its address and max_price = its price). The offers, as the site lists them:\n' +
               quoteSite(p.passes.map((x) => `- ${x.name ? `${x.name}: ` : ''}${x.price} USDC for ${x.days} days, worth it above ~${Math.floor(Number(x.price) / Number(p.price))} pages in that time - ${x.url}`).join('\n'))
             : '') +
-          (p.says ? `\nWhat the site says it sells:\n${quoteSite(p.says)}` : '')
+          (p.says ? `\nWhat the site says it sells:\n${quoteSite(p.says)}` : '') +
+          (p.preview ? `\nThe site's preview of this page (before paying):\n${quoteSite([p.preview.title, p.preview.summary].filter(Boolean).join('\n'))}` : '')
         )
       },
     },

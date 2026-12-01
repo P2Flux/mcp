@@ -1,6 +1,6 @@
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
 import { fromUnits, toUnits, type Config } from '../config.js'
-import { MAX_TEXT, offerText, offersFrom, quoteSite, toText } from '../pay.js'
+import { MAX_TEXT, offerText, offersFrom, previewFrom, quoteSite, toText, type Preview } from '../pay.js'
 import { ACCESS_TOKEN } from '../ledger.js'
 import type { Fetched } from './net.js'
 
@@ -126,7 +126,7 @@ export function createRemote(deps: RemoteDeps) {
 
   /** What a page costs and whom it pays. Throws unless it is a P2Flux seller asking USDC on this network within the cap. */
   const confirmAbove = deps.confirmAbove ?? 5_000_000n
-  async function offerOf(url: string, maxPrice: bigint | null, tokens: string[] = [], requireBudget = false): Promise<{ free: true; text: string } | { free: false; units: bigint; requirement: Requirement; resource: unknown; says?: string }> {
+  async function offerOf(url: string, maxPrice: bigint | null, tokens: string[] = [], requireBudget = false): Promise<{ free: true; text: string } | { free: false; units: bigint; requirement: Requirement; resource: unknown; says?: string; preview?: Preview }> {
     const res = await deps.fetchPage(url, headersFor(tokens))
     if (res.status >= 200 && res.status < 300) return { free: true, text: toText(res.body, res.headers['content-type'] ?? '').slice(0, MAX_TEXT) }
     if (res.status !== 402) throw new Error(`the site answered HTTP ${res.status}`)
@@ -152,7 +152,8 @@ export function createRemote(deps: RemoteDeps) {
     const named = vault.ok ? ((await vault.json()) as { pay_to?: unknown }).pay_to : null
     if (!same(named, requirement.payTo)) throw new Error('this site is not paid through P2Flux; it cannot be paid here')
     const says = offerText(header)
-    return { free: false, units: exact.units, requirement, resource: doc.resource ?? { url }, ...(says ? { says } : {}) }
+    const preview = previewFrom(String(res.body ?? ''))
+    return { free: false, units: exact.units, requirement, resource: doc.resource ?? { url }, ...(says ? { says } : {}), ...(preview ? { preview } : {}) }
   }
 
   return {
@@ -160,7 +161,11 @@ export function createRemote(deps: RemoteDeps) {
       const t = cleanTokens(tokens, url)
       const o = await offerOf(url, null, t)
       if (o.free) return t.length ? 'This page can be read without paying (with the access tokens given).' : 'This page is free to read.'
-      return `This page costs ${fromUnits(o.units)} USDC.` + (o.says ? `\nWhat the site says it sells:\n${quoteSite(o.says)}` : '')
+      return (
+        `This page costs ${fromUnits(o.units)} USDC.` +
+        (o.says ? `\nWhat the site says it sells:\n${quoteSite(o.says)}` : '') +
+        (o.preview ? `\nThe site's preview of this page (before paying):\n${quoteSite([o.preview.title, o.preview.summary].filter(Boolean).join('\n'))}` : '')
+      )
     },
 
     /** Open a payment request for the person to approve. */

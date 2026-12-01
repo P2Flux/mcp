@@ -90,6 +90,13 @@ export function accessTokens(config, host, now = Date.now()) {
     const list = accessMap(config)[host.toLowerCase()];
     return (Array.isArray(list) ? list : []).filter((a) => a && ACCESS_TOKEN.test(a.token) && a.expires > now).sort((a, b) => b.expires - a.expires).slice(0, 10).map((a) => a.token);
 }
+/** Sites this wallet holds paid access to (a pass or a plan), with when the latest access ends. */
+export function activeAccess(config, now = Date.now()) {
+    return Object.entries(accessMap(config))
+        .map(([host, list]) => ({ host, expires: Math.max(0, ...(Array.isArray(list) ? list : []).filter((a) => a && ACCESS_TOKEN.test(a.token)).map((a) => a.expires)) }))
+        .filter((a) => a.expires > now)
+        .sort((a, b) => a.expires - b.expires);
+}
 /** Keep a token a site answered a payment with. Returns its expiry, or null when it was not one. */
 export function rememberAccess(config, host, token, expires, now = Date.now()) {
     if (!token || !ACCESS_TOKEN.test(token))

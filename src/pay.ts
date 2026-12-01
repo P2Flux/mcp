@@ -168,7 +168,8 @@ export function offerText(header: string | null): string | undefined {
 
 /** `price` is per page (on chain); `prepaidPrice`, when lower, what a page costs from a prepaid balance. */
 export type Pass = { url: string; price: string; days: number; name?: string }
-export type Price = { free: true } | { free: false; price: string; prepaid: boolean; prepaidPrice?: string; offers: Offer[]; says?: string; passes?: Pass[] }
+export type Preview = { title?: string; summary?: string }
+export type Price = { free: true } | { free: false; price: string; prepaid: boolean; prepaidPrice?: string; offers: Offer[]; says?: string; passes?: Pass[]; preview?: Preview }
 
 /** What a URL costs. Pays nothing. */
 export async function checkPrice(config: Config, input: string, f: Fetch = fetch): Promise<Price> {
@@ -179,13 +180,31 @@ export async function checkPrice(config: Config, input: string, f: Fetch = fetch
     if (res.ok) return { free: true }
     throw new Error(`the site answered HTTP ${res.status}`)
   }
-  const passes = passesFrom(await res.text().catch(() => ''), url)
+  const body = await res.text().catch(() => '')
+  const passes = passesFrom(body, url)
+  const preview = previewFrom(body)
   const offers = offersFrom(config, res.headers.get('payment-required'))
   const exact = offers.find((o) => o.scheme === 'exact')
   if (!exact) throw new Error(`this page asks for payment, but not in USDC on ${config.network.label} - it cannot be paid from this wallet`)
   const says = offerText(res.headers.get('payment-required'))
   const batch = prepaidOffer(offers, exact.units)
-  return { free: false, price: fromUnits(exact.units), prepaid: !!batch, ...(batch && batch.units < exact.units ? { prepaidPrice: fromUnits(batch.units) } : {}), offers, ...(says ? { says } : {}), ...(passes.length ? { passes } : {}) }
+  return { free: false, price: fromUnits(exact.units), prepaid: !!batch, ...(batch && batch.units < exact.units ? { prepaidPrice: fromUnits(batch.units) } : {}), offers, ...(says ? { says } : {}), ...(passes.length ? { passes } : {}), ...(preview ? { preview } : {}) }
+}
+
+/** The title and short summary a seller shows before payment (402 body `preview`, P2Flux Agent Paywall): a stranger's words, clipped. */
+export function previewFrom(body: string): Preview | undefined {
+  if (body.length > 64_000) return undefined
+  let p: unknown
+  try {
+    p = (JSON.parse(body) as { preview?: unknown })?.preview
+  } catch {
+    return undefined
+  }
+  if (!p || typeof p !== 'object') return undefined
+  const { title, summary } = p as { title?: unknown; summary?: unknown }
+  const t = typeof title === 'string' ? plainText(title, 120) : ''
+  const s = typeof summary === 'string' ? plainText(summary, 400) : ''
+  return t || s ? { ...(t ? { title: t } : {}), ...(s ? { summary: s } : {}) } : undefined
 }
 
 /**
