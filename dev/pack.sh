@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # Build p2flux.mcpb: the compiled server with its production dependencies, nothing else.
+# Release: upload it TWICE to the GitHub release - as p2flux-mcp-<version>.mcpb and as p2flux.mcpb
+# (the README's stable link is releases/latest/download/p2flux.mcpb; it 404s without the second name).
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 stage="$(mktemp -d)"
