@@ -5,8 +5,8 @@ import { ExactEvmScheme, toClientEvmSigner } from '@x402/evm';
 import { BatchSettlementEvmScheme } from '@x402/evm/batch-settlement/client';
 import { FileClientChannelStorage } from '@x402/evm/batch-settlement/client/file-storage';
 import { fromUnits, toUnits } from './config.js';
-import { accessTokens, entries, refusal, rememberAccess, reserve, spentToday } from './ledger.js';
-import { account, chainClient } from './wallet.js';
+import { accessTokens, entries, openDepositAt, openPaymentFor, refusal, rememberAccess, reserve, spentToday } from './ledger.js';
+import { account, chainClient, quickBalance, reconcile } from './wallet.js';
 /**
  * Paying for a URL. The payment itself is the official x402 client; what is here is everything that
  * stands between a web page and the wallet:
@@ -15,7 +15,9 @@ import { account, chainClient } from './wallet.js';
  *     and the owner's limits BEFORE anything is signed;
  *   - the client is then allowed to sign exactly that price and nothing else - a site that answers a
  *     second, higher price to the paying request gets no signature;
- *   - money that may leave is written down first, so a crash cannot forget it.
+ *   - money that may leave is written down first, so a crash cannot forget it;
+ *   - once a payment is signed, only the site's receipt or the chain says what became of it. Whatever else the
+ *     site answers, the money counts as spent, and no second payment for that page is signed beside it.
  */
 const USER_AGENT = 'P2Flux-MCP/0.3 (+https://p2flux.com)';
 const MAX_BODY = 2 * 1024 * 1024;
@@ -49,13 +51,59 @@ export function checkedUrl(config, input) {
         throw new Error('only public web addresses are paid');
     return url;
 }
-/** A requirement whose transfer is the plain EIP-3009 authorization (the default), not Permit2. */
-const eip3009Only = (r) => {
+/** The longest a signature may stay collectible, in seconds: until then it counts against the budget. */
+const MAX_VALID = 86_400;
+/** A requirement this wallet may sign: the plain EIP-3009 authorization (the default), not Permit2, and not collectible for longer than a day. */
+export const signable = (r) => {
     const method = r.extra?.assetTransferMethod;
-    return method === undefined || method === 'eip3009';
+    return (method === undefined || method === 'eip3009') && (r.maxTimeoutSeconds === undefined || (typeof r.maxTimeoutSeconds === 'number' && r.maxTimeoutSeconds <= MAX_VALID));
 };
+/** The cheapest offer to pay for one page; the first of equals. Never only the first one listed: a dearer one may stand before it. */
+export const cheapestExact = (offers) => offers.reduce((best, o) => (o.scheme === 'exact' && (!best || o.units < best.units) ? o : best), undefined);
 /**
- * A 402 with its `extensions` removed and Permit2 offers dropped, before the x402 library reads it:
+ * Is a 2xx answer itself a request for payment (a paywall or proxy set up wrong)? Then it is not the page.
+ * After a payment only the body tells: a site may repeat its offer in the header of a page it delivers.
+ */
+export function asksForPayment(body, header) {
+    if (header)
+        return true;
+    try {
+        const doc = JSON.parse(body.replace(/^\uFEFF/, ''));
+        return typeof doc === 'object' && doc !== null && 'x402Version' in doc && Array.isArray(doc.accepts);
+    }
+    catch {
+        // Broken or cut off at the size limit, and still plainly such a request.
+        return /^\s*\{/.test(body) && /"x402Version"\s*:/.test(body) && /"accepts"\s*:\s*\[/.test(body);
+    }
+}
+export const NOT_THE_PAGE = 'the site answered HTTP 200 with a request for payment instead of the page. This is a fault of the site: the page is not free, it was not read, and nothing was signed.';
+export function receiptFrom(header, network, payer) {
+    if (!header || header.length > 65_536)
+        return { confirmed: false };
+    try {
+        const r = JSON.parse(Buffer.from(header, 'base64').toString('utf8'));
+        const transaction = typeof r.transaction === 'string' && /^0x[0-9a-fA-F]{64}$/.test(r.transaction) ? r.transaction : undefined;
+        const reason = siteCode(r.errorReason);
+        const ours = (r.network === undefined || r.network === network) && (r.payer === undefined || String(r.payer).toLowerCase() === payer.toLowerCase());
+        return { confirmed: r.success === true && !!transaction && ours, ...(transaction ? { transaction } : {}), ...(reason ? { reason } : {}) };
+    }
+    catch {
+        return { confirmed: false };
+    }
+}
+/** A site's error code (insufficient_funds, settlement_pending): one word of code, never a sentence the assistant could follow. */
+export const siteCode = (v) => (typeof v === 'string' && /^[a-z0-9_]{1,80}$/i.test(v) ? v : undefined);
+/** The same from the `error` of a 402's offer. */
+export function refusalCode(header) {
+    try {
+        return siteCode(JSON.parse(Buffer.from(header ?? '', 'base64').toString('utf8')).error);
+    }
+    catch {
+        return undefined;
+    }
+}
+/**
+ * A 402 with its `extensions` removed and offers this wallet does not sign dropped, before the x402 library reads it:
  * extensions are where a site asks the client to sign extra things (an unlimited ERC-20 approval for
  * gas sponsoring, say), and nothing a page says may widen what this wallet signs beyond the price.
  */
@@ -70,7 +118,7 @@ const withoutExtensions = (f) => async (input, init) => {
         const doc = JSON.parse(Buffer.from(header, 'base64').toString('utf8'));
         delete doc.extensions;
         if (Array.isArray(doc.accepts))
-            doc.accepts = doc.accepts.filter((a) => a && typeof a === 'object' && eip3009Only(a));
+            doc.accepts = doc.accepts.filter((a) => a && typeof a === 'object' && signable(a));
         const headers = new Headers(res.headers);
         headers.set('payment-required', Buffer.from(JSON.stringify(doc)).toString('base64'));
         return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
@@ -99,7 +147,10 @@ export function offersFrom(config, header) {
             continue;
         if (typeof o.amount !== 'string' || !/^[1-9]\d{0,17}$/.test(o.amount))
             continue;
-        if (typeof o.payTo !== 'string' || !/^0x[0-9a-fA-F]{40}$/.test(o.payTo))
+        if (typeof o.payTo !== 'string' || !/^0x[0-9a-fA-F]{40}$/.test(o.payTo) || !signable(o))
+            continue;
+        // Without these there is nothing to sign: such an offer must not stand in for one that can be paid.
+        if (o.scheme === 'exact' && (typeof o.extra?.name !== 'string' || typeof o.extra?.version !== 'string' || typeof o.maxTimeoutSeconds !== 'number'))
             continue;
         const min = typeof o.extra?.minDeposit === 'string' && /^\d{1,18}$/.test(o.extra.minDeposit) ? BigInt(o.extra.minDeposit) : 0n;
         out.push({ scheme: o.scheme, units: BigInt(o.amount), minDeposit: min, payTo: o.payTo });
@@ -124,10 +175,13 @@ export function toText(body, contentType) {
         .trim()
         .slice(0, MAX_TEXT);
 }
-async function bodyOf(res) {
+const bodyOf = async (res) => (await readBody(res)).text;
+/** At most MAX_BODY of an answer. `cut`: there was more, so what it is cannot be told for certain. */
+async function readBody(res) {
     const reader = res.body?.getReader();
     if (!reader)
-        return '';
+        return { text: '', cut: false };
+    let cut = false;
     const chunks = [];
     let size = 0;
     for (;;) {
@@ -136,12 +190,13 @@ async function bodyOf(res) {
             break;
         size += value.length;
         if (size > MAX_BODY) {
+            cut = true;
             await reader.cancel();
             break;
         }
         chunks.push(value);
     }
-    return Buffer.concat(chunks).toString('utf8');
+    return { text: Buffer.concat(chunks).toString('utf8'), cut };
 }
 /** Access tokens this site gave earlier go back to it, and only to it (always over https, see checkedUrl). */
 const tokenHeader = (tokens) => (tokens.length ? { 'p2flux-access-token': tokens.join(', ') } : {});
@@ -171,17 +226,21 @@ export function offerText(header) {
 export async function checkPrice(config, input, f = fetch) {
     const url = checkedUrl(config, input);
     const res = await plain(f, url, accessTokens(config, url.host));
-    if (res.status !== 402) {
+    if (!res.ok && res.status !== 402) {
         await res.body?.cancel();
-        if (res.ok)
-            return { free: true };
         throw new Error(`the site answered HTTP ${res.status}`);
+    }
+    if (res.ok) {
+        const { text: body, cut } = await readBody(res);
+        if (asksForPayment(body, res.headers.get('payment-required')))
+            throw new Error(NOT_THE_PAGE);
+        return { free: true, ...(cut ? { cut: true } : {}) };
     }
     const body = await bodyOf(res).catch(() => '');
     const passes = passesFrom(body, url);
     const preview = previewFrom(body);
     const offers = offersFrom(config, res.headers.get('payment-required'));
-    const exact = offers.find((o) => o.scheme === 'exact');
+    const exact = cheapestExact(offers);
     if (!exact)
         throw new Error(`this page asks for payment, but not in USDC on ${config.network.label} - it cannot be paid from this wallet`);
     const says = offerText(res.headers.get('payment-required'));
@@ -261,29 +320,50 @@ export function depositFor(ctx, maxPrepaid, leftToday) {
 const prepaidOffer = (offers, perPage) => offers.find((o) => o.scheme === 'batch-settlement' && o.units <= perPage);
 export async function readPaid(config, input, maxPrice, f = fetch, now = Date.now, ask) {
     const url = checkedUrl(config, input);
+    // The page as the site sees it: a #fragment is not sent, and must not make one page look like two.
+    const page = url.href.split('#')[0];
     const tokens = accessTokens(config, url.host, now());
     const first = await plain(f, url, tokens);
+    const freeRead = async (res) => {
+        const { text: body, cut } = await readBody(res);
+        if (asksForPayment(body, res.headers.get('payment-required')))
+            throw new Error(NOT_THE_PAGE);
+        return { text: toText(body, res.headers.get('content-type') ?? ''), paid: '0.00', how: 'free', ...(cut ? { cut: true } : {}), ...(tokens.length ? { accessSent: true } : {}) };
+    };
     if (first.ok)
-        return { text: toText(await bodyOf(first), first.headers.get('content-type') ?? ''), paid: '0.00', how: 'free', ...(tokens.length ? { accessSent: true } : {}) };
+        return freeRead(first);
     await first.body?.cancel();
     if (first.status !== 402)
         throw new Error(`the site answered HTTP ${first.status}`);
     const offers = offersFrom(config, first.headers.get('payment-required'));
-    const exact = offers.find((o) => o.scheme === 'exact');
+    const exact = cheapestExact(offers);
     if (!exact)
         throw new Error(`this page asks for payment, but not in USDC on ${config.network.label} - it cannot be paid from this wallet`);
     const price = exact.units;
+    // Payments nobody confirmed stand in the way: the chain may know by now what became of them.
+    let list = entries(config);
+    if (openPaymentFor(list, page, now()) || spentToday(list, now()) + price > config.perDay) {
+        await reconcile(config);
+        list = entries(config);
+    }
+    const repeated = (l) => {
+        const earlier = openPaymentNote(l, page, now());
+        return earlier && `${earlier} A second payment was not signed.`;
+    };
+    const open = repeated(list);
+    if (open)
+        throw new Error(open);
     if (maxPrice !== null && price > maxPrice)
         throw new Error(`this page costs ${fromUnits(price)} USDC, above the maximum of ${fromUnits(maxPrice)} given for it. Nothing was paid.`);
     /* The budget: inside it the payment simply goes through. Above it - one payment over the limit per
      * payment, or over what is left of the day - the PERSON is asked in a dialog of their app, which the
      * assistant cannot answer; never above P2FLUX_MAX_CONFIRMED. */
-    const spent = spentToday(entries(config), now());
+    const spent = spentToday(list, now());
     const overBudget = price > config.perPayment || spent + price > config.perDay;
     let confirmed = false;
     if (overBudget) {
         const says = offerText(first.headers.get('payment-required'));
-        const budget = `your budget is ${fromUnits(config.perPayment)} USDC per payment and ${fromUnits(config.perDay)} USDC a day (${fromUnits(spent)} spent in the last 24 hours)`;
+        const budget = `your budget is ${fromUnits(config.perPayment)} USDC per payment and ${fromUnits(config.perDay)} USDC a day (${fromUnits(spent)} spent in the last 24 hours, unconfirmed payments included)`;
         if (price > config.maxConfirmed)
             throw new Error(`this page costs ${fromUnits(price)} USDC, above the most this wallet ever pays (${fromUnits(config.maxConfirmed)}). Nothing was paid.`);
         const answer = ask ? await ask(`Pay ${fromUnits(price)} USDC to ${url.host}? This is above ${budget}.${says ? ` The site says what it sells: "${says}"` : ''}`) : null;
@@ -294,8 +374,14 @@ export async function readPaid(config, input, maxPrice, f = fetch, now = Date.no
             throw new Error('the user declined the payment. Nothing was paid.');
         confirmed = true;
     }
-    const signer = toClientEvmSigner(account(config), chainClient(config));
-    const paying = (scheme, amount, payTo, onDeposit, minDeposit = 0n) => {
+    const wallet = account(config);
+    // A payment the wallet cannot cover is not signed at all: it would only count as open. null: not known, go on.
+    const balance = await quickBalance(config, wallet.address);
+    const channels = new FileClientChannelStorage({ directory: join(config.dir, 'channels') });
+    /* Every signature passes `allow` first, which throws unless it is one this payment may have, and which
+     * writes a transfer down before it exists: what is signed is known here even if the process dies next. */
+    const paying = (scheme, amount, payTo, allow, onDeposit, minDeposit = 0n) => {
+        const signer = toClientEvmSigner({ address: wallet.address, signTypedData: async (m) => (allow(m), wallet.signTypedData(m)) }, chainClient(config));
         // The library's own cap (1 USDC by default) set to exactly the price checked above: no more, and
         // nothing less that would stop a payment the budget or the person allowed.
         const client = new x402Client().setSpendControls({ maxAmountPerPayment: false, allowedAssets: [{ network: config.network.caip, asset: config.network.usdc, maxAmountPerPayment: amount.toString() }] });
@@ -310,111 +396,181 @@ export async function readPaid(config, input, maxPrice, f = fetch, now = Date.no
             /* Only the authorization this wallet understands: a transfer signed for exactly this price.
              * `permit2` would have the library set a standing (unlimited) Permit2 approval first - more
              * than the price shown, and not something a web page gets to ask for. */
-            eip3009Only(r)));
+            signable(r)));
         if (scheme === 'exact')
             client.register(config.network.caip, new ExactEvmScheme(signer));
         else {
             client.register(config.network.caip, new BatchSettlementEvmScheme(signer, {
-                storage: new FileClientChannelStorage({ directory: join(config.dir, 'channels') }),
+                storage: channels,
                 depositPolicy: { depositMultiplier: depositMultiplier(amount, minDeposit) },
                 // A deposit is money leaving the wallet: it must fit the prepaid cap and what is left of today.
-                depositStrategy: (ctx) => {
-                    const deposit = onDeposit?.(ctx) ?? false;
-                    return deposit === false ? false : deposit.toString();
-                },
+                depositStrategy: (ctx) => onDeposit(ctx).toString(),
             }));
         }
-        const signedFetch = withoutExtensions(named(f, tokens));
-        return wrapFetchWithPayment(signedFetch, client);
+        return wrapFetchWithPayment(withoutExtensions(named(f, tokens)), client);
+    };
+    /** Make the paid request and read all of its answer, whatever goes wrong on the way. */
+    const send = async (pay) => {
+        let res;
+        let body = '';
+        let failure;
+        try {
+            res = await pay(url);
+            body = await bodyOf(res);
+        }
+        catch (err) {
+            failure = String(err.message);
+        }
+        const receipt = receiptFrom(res?.headers.get('payment-response'), config.network.caip, wallet.address);
+        const notThePage = !!res?.ok && asksForPayment(body, null);
+        const delivered = !!res?.ok && failure === undefined && !notThePage;
+        const got = failure !== undefined ? 'the site gave no complete answer to the paid request' : notThePage ? `the site answered the paid request with HTTP ${res.status} and another request for payment` : `the site answered HTTP ${res?.status} to the paid request`;
+        const reason = receipt.reason ?? refusalCode(res?.headers.get('payment-required'));
+        // The library's message can quote the site's 402 (its JSON, an abort reason): fenced, like refund errors.
+        const details = failure === undefined ? '' : `Details, which may quote the site:\n${quoteSite(plainText(failure, 300))}`;
+        return { res, body, receipt, delivered, got, reason, details };
+    };
+    /** Said when a signed payment bought nothing and was not confirmed. Never "nothing was paid": that would invite a second payment. */
+    const notConfirmed = (s, units, auth, what = 'A payment') => new Error(`${s.got}. ${what} of ${fromUnits(units)} USDC was SIGNED AND SENT to it and is NOT CONFIRMED: the site may still collect it, so it counts against the daily limit.` +
+        (s.reason ? ` The site's reason code: ${s.reason}.` : '') +
+        (s.receipt.transaction ? ` The transaction the site names, which may still go through: ${config.network.explorer}/tx/${s.receipt.transaction}` : '') +
+        ` Do not pay for this page again; tell the user. ${whenKnown(auth)}` +
+        (s.details ? `\n${s.details}` : ''));
+    /** The site says it collected, and gave no page. */
+    const paidForNothing = (s, units) => new Error(`the site says it collected ${fromUnits(units)} USDC, but ${s.got}. Transaction, as the site names it: ${config.network.explorer}/tx/${s.receipt.transaction}. Do not pay for this page again; tell the user.${s.details ? `\n${s.details}` : ''}`);
+    /** Record what happened. A log that cannot be written now keeps the signed reservation, so the money stays counted: the page or the message must not be lost over it. */
+    const record = (write) => {
+        try {
+            write();
+        }
+        catch {
+            /* the reservation stands */
+        }
     };
     // A payment that bought a period (a subscription) is answered with a token for later requests.
     const accessOf = (res) => {
         const until = rememberAccess(config, url.host, res.headers.get('p2flux-access-token'), res.headers.get('p2flux-access-expires'), now());
         return until === null ? {} : { accessUntil: new Date(until).toISOString().slice(0, 10) };
     };
-    const transactionOf = (res) => {
-        try {
-            const t = JSON.parse(Buffer.from(res.headers.get('payment-response') ?? '', 'base64').toString('utf8')).transaction;
-            return typeof t === 'string' && /^0x[0-9a-fA-F]{64}$/.test(t) ? t : undefined;
-        }
-        catch {
-            return undefined;
-        }
-    };
     // Prepaid first when the site offers it and the owner allows it: no transaction per page.
     const batch = prepaidOffer(offers, price);
     if (!confirmed && batch && config.maxPrepaid > 0n && batch.minDeposit <= config.maxPrepaid) {
-        let deposited = 0n;
-        // A deposit is written down the moment it is decided, before it is signed.
-        let settleDeposit = null;
+        let signed = false;
+        let deposit;
+        let staleChannel;
+        let voucher;
+        // A deposit is written down the moment it is decided, before it is signed. Throwing signs nothing: the page is then paid on its own.
         const onDeposit = (ctx) => {
+            // The library remembers what the channel held BEFORE this deposit, and would never look again: see below.
+            staleChannel = ctx.channelId.toLowerCase();
             const d = depositFor(ctx, config.maxPrepaid, config.perDay);
-            if (d === false)
-                return false;
-            try {
-                // What is left of today is read under the ledger's lock, with the reservation: two processes cannot both fit.
-                settleDeposit = reserve(config, url.toString(), d, now(), (list) => (spentToday(list, now()) + d > config.perDay ? 'above the daily limit' : null));
-            }
-            catch {
-                return false;
-            }
-            deposited += d;
+            if (d === false || deposit || (balance !== null && balance < d) || openDepositAt(entries(config), url.host, now()))
+                throw new Error('no deposit is made');
+            // What is left of today is read under the ledger's lock, with the reservation: two processes cannot both fit.
+            deposit = { units: d, settle: reserve(config, page, d, now(), (l) => repeated(l) ?? (openDepositAt(l, url.host, now()) ? 'a deposit is open' : spentToday(l, now()) + d > config.perDay ? 'above the daily limit' : null), true) };
             return d;
         };
-        const depositEntry = (transaction) => deposited > 0n ? [{ at: now(), url: url.toString(), units: deposited.toString(), kind: 'deposit', ...(transaction ? { transaction } : {}) }] : [];
-        const close = (list, voucher) => {
-            const outcome = voucher ? [...list, { at: now(), url: url.toString(), units: batch.units.toString(), kind: 'voucher' }] : list;
-            if (settleDeposit)
-                settleDeposit(outcome);
-            else if (outcome.length)
-                reserve(config, url.toString(), 0n, now())(outcome);
-        };
-        try {
-            const res = await paying('batch-settlement', batch.units, batch.payTo, onDeposit, batch.minDeposit)(url);
-            if (res.ok) {
-                close(depositEntry(transactionOf(res)), true);
-                return { text: toText(await bodyOf(res), res.headers.get('content-type') ?? ''), paid: fromUnits(batch.units), how: 'prepaid balance', ...(deposited > 0n ? { deposited: fromUnits(deposited) } : {}), ...accessOf(res) };
+        const allow = (m) => {
+            if (m.primaryType !== 'Voucher') {
+                if (!deposit || deposit.auth)
+                    throw new Error('this is not a deposit that was decided');
+                const auth = authorizationIn(config, m, 'ReceiveWithAuthorization', deposit.units);
+                deposit.settle.signed({ auth });
+                deposit.auth = auth;
             }
-            await res.body?.cancel();
-            // Whether a signed deposit went out is not known here: it stays counted.
-            close(depositEntry(), false);
-        }
-        catch {
-            close(depositEntry(), false);
+            else if (!deposit && !voucher) {
+                // Written down as one that brought no page, until the page is here.
+                voucher = reserve(config, page, 0n, now(), repeated);
+                voucher.signed({ kind: 'voucher', units: batch.units.toString(), unconfirmed: true });
+            }
+            signed = true;
+        };
+        const s = await send(paying('batch-settlement', batch.units, batch.payTo, allow, onDeposit, batch.minDeposit));
+        // Unless the site confirmed the deposit, the channel is read from the chain next time: money that did arrive there is then used and can be withdrawn.
+        // Only then: a record with a balance also knows what was spent of it, which the chain does not know yet.
+        if (staleChannel && ((deposit?.auth && !s.receipt.confirmed) || (await channels.get(staleChannel).catch(() => undefined))?.balance === '0'))
+            await channels.delete(staleChannel).catch(() => { });
+        if (!signed)
+            record(() => deposit?.settle([]));
+        else {
+            const outcome = [];
+            if (deposit) {
+                const { confirmed: sure, transaction } = s.receipt;
+                outcome.push({ at: now(), url: page, units: deposit.units.toString(), kind: sure ? 'deposit' : 'unconfirmed', deposit: true, ...(deposit.auth ? { auth: deposit.auth } : {}), ...(transaction ? { transaction } : {}), ...(s.delivered ? { delivered: true } : {}) });
+            }
+            if (s.delivered || !deposit)
+                outcome.push({ at: now(), url: page, units: batch.units.toString(), kind: 'voucher', ...(s.delivered ? {} : { unconfirmed: true }) });
+            record(() => (deposit?.settle ?? voucher)?.(outcome));
+            if (s.delivered) {
+                return { text: toText(s.body, s.res.headers.get('content-type') ?? ''), paid: fromUnits(batch.units), how: 'prepaid balance', ...(deposit ? { deposited: fromUnits(deposit.units) } : {}), ...(deposit && !s.receipt.confirmed ? { unconfirmed: true } : {}), ...accessOf(s.res) };
+            }
+            // The site holds a signature for this page: paying it a second time, one by one, is not ours to decide.
+            if (deposit && s.receipt.confirmed)
+                throw paidForNothing(s, deposit.units);
+            if (deposit)
+                throw notConfirmed(s, deposit.units, deposit.auth, 'A prepaid deposit');
+            throw new Error(`${s.got}. ${fromUnits(batch.units)} USDC for this page was signed from the prepaid balance at this site, and the site may take it from there; no new money left the wallet.${s.reason ? ` The site's reason code: ${s.reason}.` : ''} It is not tried again for 24 hours; tell the user. withdraw_prepaid takes the rest of the balance back.${s.details ? `\n${s.details}` : ''}`);
         }
     }
+    if (balance !== null && balance < price)
+        throw new Error(`this page costs ${fromUnits(price)} USDC and the wallet holds ${fromUnits(balance)}. Nothing was signed. add_budget makes a top-up link for the user.`);
     // The limits are checked under the ledger's lock, together with the reservation: two processes on one wallet cannot both pass.
-    const settle = reserve(config, url.toString(), price, now(), (list) => {
-        const why = confirmed ? null : refusal(config, price, list, now());
-        return why && `paying ${fromUnits(price)} USDC for this page would go ${why} (${fromUnits(config.perDay)} USDC a day, ${fromUnits(spentToday(list, now()))} spent in the last 24 hours). Nothing was paid.`;
+    const settle = reserve(config, page, price, now(), (l) => {
+        const again = repeated(l);
+        if (again)
+            return again;
+        const why = confirmed ? null : refusal(config, price, l, now());
+        return why && `paying ${fromUnits(price)} USDC for this page would go ${why} (${fromUnits(config.perDay)} USDC a day, ${fromUnits(spentToday(l, now()))} spent in the last 24 hours). Nothing was paid.`;
     });
-    let res;
-    try {
-        res = await paying('exact', price, exact.payTo)(url);
+    let auth;
+    const s = await send(paying('exact', price, exact.payTo, (m) => {
+        if (auth)
+            throw new Error('this page was already signed for');
+        const a = authorizationIn(config, m, 'TransferWithAuthorization', price, exact.payTo);
+        settle.signed({ auth: a });
+        auth = a;
+    }));
+    if (!auth) {
+        // Not signed, so nothing can be collected - whatever the site says. Only this releases the money.
+        record(() => settle([]));
+        if (s.res?.ok && !s.details) {
+            if (asksForPayment(s.body, s.res.headers.get('payment-required')))
+                throw new Error(NOT_THE_PAGE);
+            return { text: toText(s.body, s.res.headers.get('content-type') ?? ''), paid: '0.00', how: 'free', ...(tokens.length ? { accessSent: true } : {}) };
+        }
+        throw new Error(s.details ? `the payment could not be made. ${s.details}` : `the site answered HTTP ${s.res?.status}`);
     }
-    catch (err) {
-        // Nothing was signed if the client could not read or refused the offer (the library's own prefix,
-        // at the start: site text later in a message must not release money); anything else stays counted.
-        const message = String(err.message);
-        if (/^Failed to (create payment payload|parse payment requirements)/.test(message))
-            settle([]);
-        // The library's message can quote the site's 402 (its JSON, an abort reason): fenced, like refund errors.
-        throw new Error(`the payment could not be made. Details, which may quote the site:\n${quoteSite(plainText(message, 300))}`);
+    const { confirmed: sure, transaction } = s.receipt;
+    const signedAuth = auth;
+    record(() => settle([{ at: now(), url: page, units: price.toString(), kind: sure ? 'exact' : 'unconfirmed', auth: signedAuth, ...(transaction ? { transaction } : {}), ...(s.delivered ? { delivered: true } : {}) }]));
+    if (!s.delivered) {
+        if (!sure)
+            throw notConfirmed(s, price, auth);
+        throw paidForNothing(s, price);
     }
-    if (res.status === 402) {
-        await res.body?.cancel();
-        settle([]);
-        throw new Error('the site refused the payment (is there enough USDC in the wallet? check with wallet_balance; if it is low, add_budget makes a top-up link for the user). Nothing was paid.');
-    }
-    const transaction = transactionOf(res);
-    /* An error with no receipt: the site did not say it collected, but it holds a signed payment it could still
-     * collect - so it counts against the daily limit, and is listed as unconfirmed, not as paid. */
-    const unconfirmed = !res.ok && !transaction;
-    settle([{ at: now(), url: url.toString(), units: price.toString(), kind: unconfirmed ? 'unconfirmed' : 'exact', ...(transaction ? { transaction } : {}) }]);
-    if (!res.ok)
-        throw new Error(unconfirmed ? `the site answered HTTP ${res.status} and did not confirm a payment. ${fromUnits(price)} USDC was signed for this site only and counts against the daily limit for 24 hours, in case it collects it. Check the address and its parameters.` : `paid ${fromUnits(price)} USDC, but the site answered HTTP ${res.status}`);
-    return { text: toText(await bodyOf(res), res.headers.get('content-type') ?? ''), paid: fromUnits(price), how: 'per page', ...(transaction ? { transaction } : {}), ...accessOf(res) };
+    return { text: toText(s.body, s.res.headers.get('content-type') ?? ''), paid: fromUnits(price), how: 'per page', ...(sure ? {} : { unconfirmed: true }), ...(transaction ? { transaction } : {}), ...accessOf(s.res) };
 }
+/** The USDC authorization about to be signed - or an error, when it is not exactly the one that was decided. */
+function authorizationIn(config, m, type, atMost, to) {
+    const { from, to: payee, value, validBefore, nonce } = m.message;
+    const until = Number(validBefore);
+    if (m.primaryType !== type || typeof value !== 'bigint' || value > atMost || (to !== undefined && (value !== atMost || String(payee).toLowerCase() !== to.toLowerCase())) ||
+        Number(m.domain?.chainId) !== config.network.chain.id || String(m.domain?.verifyingContract).toLowerCase() !== config.network.usdc.toLowerCase() ||
+        typeof from !== 'string' || typeof nonce !== 'string' || !/^0x[0-9a-fA-F]{64}$/.test(nonce) || !(until <= Date.now() / 1000 + MAX_VALID + 60))
+        throw new Error('this signature is not the payment that was checked');
+    return { network: config.network.caip, from, nonce, validBefore: until };
+}
+/** What to say about a page with an earlier payment that bought nothing and is not settled - also when the page is free or too dear now. */
+export function openPaymentNote(list, url, now = Date.now()) {
+    const e = openPaymentFor(list, url.split('#')[0], now);
+    if (!e)
+        return null;
+    const amount = `${fromUnits(BigInt(e.units))} USDC`;
+    if (e.kind === 'voucher')
+        return `${amount} for this page was signed from the prepaid balance earlier and the page did not come; the site may take it from there. The page is not tried again for 24 hours.`;
+    return `an earlier payment of ${amount} for this page is not settled yet: ${e.kind === 'exact' || e.kind === 'deposit' ? 'the site says it collected it, gave no page, and the chain has not shown it yet' : 'the site may still collect it'}. ${e.auth || e.kind === 'reserved' ? whenKnown(e.auth) : 'It is held against the page for 24 hours.'}`;
+}
+const whenKnown = (auth) => auth ? `The signature expires at ${new Date(auth.validBefore * 1000).toISOString().slice(0, 16).replace('T', ' ')} UTC; about half an hour after that, spending_report can tell from the chain whether the money was collected.` : 'Try again in a few minutes.';
 /**
  * Take the unused prepaid balance for a site back into the wallet. The site is asked to return it
  * (the official cooperative refund): nothing is paid, and the money can only go to this wallet - the

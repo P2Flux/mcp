@@ -52,7 +52,15 @@ Smithery and on Glama.
 - Pays pages that ask with HTTP 402 (the x402 standard) in USDC on Base. Nothing else.
 - Checks the price against your limits **before** signing, and signs exactly that price. A site that
   changes the price between the check and the payment gets nothing.
+- When a page has several offers, takes the cheapest one this wallet can sign.
 - Keeps a spending log on your computer; the daily limit survives restarts.
+- Counts a payment from the moment it is signed. If the site then answers with an error, asks for payment
+  again or does not answer, it may still collect the money: the payment is listed as *not confirmed*, keeps
+  counting against the daily limit, and no second payment for that page is signed beside it.
+  `spending_report` asks the chain about such payments and lists them as confirmed, or as failed once it is
+  certain that they can never be collected (about half an hour after the signature expires).
+- Does not sign a payment the wallet cannot cover, or one that a site could still collect after more than a day.
+- Reports a page that answers "200 OK" with a request for payment as a fault of the site, not as a free page.
 - Money put aside at a site and not used comes back when you ask (*"take my unused balance at that
   site back"*) once 0.10 USDC of it was used or after a day without use, and on its own after a week
   without use when it is 0.50 USDC or more.

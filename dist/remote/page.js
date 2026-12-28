@@ -81,10 +81,13 @@ export const PAGE_JS = `(async () => {
       const r = await fetch('/approve/' + id, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ signature, authorization, confirmed: !!d.confirm && $('ok').checked }) })
       const out = await r.json()
       if (!r.ok) throw new Error(out.error || 'the payment was not accepted')
-      say('Paid. Go back to your assistant - it has the page now.', 'ok')
+      say((out.confirmed ? 'Paid.' : 'Signed and sent. The site gave the page but did not confirm the payment.') + ' Go back to your assistant - it has the page now.', 'ok')
     } catch (e) {
       say((e && e.message) || 'Cancelled.', 'err')
-      button.disabled = !!d.confirm && !$('ok').checked
+      // A closed request stays closed: the wallet must not be asked to sign a payment beside one that may still be collected.
+      const now = await fetch('/approve/' + id + '/data').then((r) => r.json()).catch(() => ({}))
+      button.disabled = now.state !== 'waiting' || (!!d.confirm && !$('ok').checked)
+      $('ok').disabled = now.state !== 'waiting'
     }
   }
 })()`;

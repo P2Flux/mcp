@@ -1,8 +1,8 @@
 import { z } from 'zod';
 import { fromUnits, toUnits } from './config.js';
 import { activeAccess, entries, spentToday } from './ledger.js';
-import { checkPrice, plainText, quoteSite, readPaid, UNTRUSTED, withdrawPrepaid } from './pay.js';
-import { account, usdcBalance, walletExists } from './wallet.js';
+import { checkPrice, openPaymentNote, plainText, quoteSite, readPaid, UNTRUSTED, withdrawPrepaid } from './pay.js';
+import { account, reconcile, usdcBalance, walletExists } from './wallet.js';
 /** Budget links: subscription links start at 1 USDC; 500 keeps a hot wallet a pocket, not a safe. */
 const BUDGET_MIN = 1000000n;
 const BUDGET_MAX = 500000000n;
@@ -50,8 +50,9 @@ export function tools(config, f = fetch, ask) {
             run: async () => {
                 const { address } = account(config);
                 const balance = await usdcBalance(config, address);
+                await reconcile(config);
                 const access = activeAccess(config).map((a) => `Paid access to ${a.host} until ${new Date(a.expires).toISOString().slice(0, 10)}`);
-                return [`Balance: ${fromUnits(balance)} USDC (${address}, ${config.network.label})`, `Spent in the last 24 hours: ${fromUnits(spentToday(entries(config)))} USDC`, limits(config), ...access].join('\n');
+                return [`Balance: ${fromUnits(balance)} USDC (${address}, ${config.network.label})`, `Spent in the last 24 hours: ${fromUnits(spentToday(entries(config)))} USDC (payments not confirmed yet included)`, limits(config), ...access].join('\n');
             },
         },
         find_paid_content: {
@@ -77,9 +78,12 @@ export function tools(config, f = fetch, ask) {
             input: { url: z.string().max(2048).describe('The page address (https).') },
             run: async ({ url }) => {
                 const p = await checkPrice(config, url, f);
+                const earlier = openPaymentNote(entries(config), new URL(url).href);
+                if (p.free && p.cut)
+                    return `The site asked for no payment in the first 2 MB of its answer; the rest was not read, so this is not certain.${earlier ? ` Note: ${earlier}` : ''}`;
                 if (p.free)
-                    return 'This page is free to read.';
-                return (`This page costs ${p.price} USDC.${p.prepaidPrice ? ` From a prepaid balance it costs ${p.prepaidPrice} USDC.` : p.prepaid ? ' It can also be paid from a prepaid balance.' : ''}` +
+                    return `${earlier ? `This page can be read without paying now. Note: ${earlier}` : 'This page is free to read.'}`;
+                return (`${earlier ? `Note: ${earlier}\n` : ''}This page costs ${p.price} USDC.${p.prepaidPrice ? ` From a prepaid balance it costs ${p.prepaidPrice} USDC.` : p.prepaid ? ' It can also be paid from a prepaid balance.' : ''}` +
                     (p.passes
                         ? '\nThe site also sells access for a period (no payment per page while it lasts; ask the user first, then buy with read_paid on its address and max_price = its price). ' +
                             `Each offer pays off when the user reads more pages in its period than its price divided by ${p.price} USDC. The offers, as the site lists them:\n` +
@@ -100,11 +104,14 @@ export function tools(config, f = fetch, ask) {
                 if (max_price && max === null)
                     throw new Error(`max_price "${max_price}" is not an amount like 0.10`);
                 const r = await readPaid(config, url, max, f, Date.now, ask);
+                const earlier = r.how === 'free' ? openPaymentNote(entries(config), new URL(url).href) : null;
                 const receipt = (r.how === 'free'
-                    ? r.accessSent ? 'Read without paying (an access token this site gave earlier was sent with the request).' : 'This page was free.'
-                    : `Paid ${r.paid} USDC (${r.how})${r.deposited ? `; ${r.deposited} USDC was put into the prepaid balance for this site first` : ''}.` +
+                    ? r.accessSent ? 'Read without paying (an access token this site gave earlier was sent with the request).' : r.cut ? 'Read without paying. The answer was longer than 2 MB and was cut off, so it is not certain that this is the page.' : earlier ? 'Read without paying now.' : 'This page was free.'
+                    : `${r.unconfirmed && !r.deposited ? 'Signed' : 'Paid'} ${r.paid} USDC (${r.how})${r.deposited ? `; ${r.deposited} USDC was put into the prepaid balance for this site first` : ''}.` +
+                        (r.unconfirmed ? ' The site gave the page but did not confirm the payment; it counts as spent, and spending_report shows later what the chain says.' : '') +
                         (r.transaction ? ` Transaction: ${config.network.explorer}/tx/${r.transaction}` : '')) +
-                    (r.accessUntil ? ` This payment also bought access to this site until ${r.accessUntil}; later pages there are read without paying.` : '');
+                    (r.accessUntil ? ` This payment also bought access to this site until ${r.accessUntil}; later pages there are read without paying.` : '') +
+                    (earlier ? ` Note: ${earlier}` : '');
                 return [receipt, UNTRUSTED, '---', r.text].join('\n');
             },
         },
@@ -168,17 +175,30 @@ export function tools(config, f = fetch, ask) {
             },
         },
         spending_report: {
-            description: 'List what the wallet paid for: when, which page, how much.',
+            description: 'List what the wallet paid for: when, which page, how much, and whether it was confirmed. Checks payments that are still open on the chain.',
             input: {},
             run: async () => {
-                const list = entries(config).filter((e) => e.kind !== 'reserved');
+                await reconcile(config);
+                const list = entries(config);
                 if (!list.length)
                     return 'Nothing was paid yet.';
-                const total = list.filter((e) => e.kind !== 'voucher' && e.kind !== 'refund').reduce((s, e) => s + BigInt(e.units), 0n);
-                const label = { exact: 'paid', deposit: 'prepaid deposit', voucher: 'from prepaid balance', refund: 'prepaid balance returned to the wallet', reserved: '', unconfirmed: 'signed, site answered an error (not confirmed)' };
+                const sum = (which) => fromUnits(list.filter(which).reduce((s, e) => s + BigInt(e.units), 0n));
+                const label = (e) => {
+                    const what = e.deposit || e.kind === 'deposit' ? 'prepaid deposit' : 'payment';
+                    switch (e.kind) {
+                        case 'exact':
+                        case 'deposit': return `${e.kind === 'exact' ? 'paid' : what}, ${e.onChain ? 'confirmed on the chain' : e.transaction ? 'confirmed by the site' : 'no receipt recorded'}`;
+                        case 'voucher': return e.unconfirmed ? 'signed from prepaid balance, the page did not come' : 'from prepaid balance';
+                        case 'refund': return 'prepaid balance returned to the wallet';
+                        case 'failed': return `${what} FAILED: never collected, no money moved`;
+                        case 'unconfirmed': return `${what} signed, NOT CONFIRMED: the site may still collect it${e.delivered ? ' (the page came)' : ''}`;
+                        case 'reserved': return e.auth ? `${what} signed, NOT CONFIRMED: interrupted before the site answered` : `${what} started, outcome not recorded`;
+                    }
+                };
                 return [
-                    `Total that left the wallet: ${fromUnits(total)} USDC. Last 24 hours: ${fromUnits(spentToday(entries(config)))} USDC.`,
-                    ...list.slice(-50).reverse().map((e) => `${new Date(e.at).toISOString().slice(0, 16).replace('T', ' ')}  ${fromUnits(BigInt(e.units))} USDC  ${label[e.kind]}  ${e.url}`),
+                    `Confirmed on the chain: ${sum((e) => !!e.onChain)} USDC. Confirmed by the site only: ${sum((e) => (e.kind === 'exact' || e.kind === 'deposit') && !e.onChain && !!e.transaction)} USDC. Signed but not confirmed: ${sum((e) => e.kind === 'reserved' || e.kind === 'unconfirmed' || ((e.kind === 'exact' || e.kind === 'deposit') && !e.onChain && !e.transaction))} USDC. Failed (no money moved): ${sum((e) => e.kind === 'failed')} USDC.`,
+                    `Counted against the daily limit, last 24 hours: ${fromUnits(spentToday(list))} USDC (confirmed and not confirmed).`,
+                    ...list.slice(-50).reverse().map((e) => `${new Date(e.at).toISOString().slice(0, 16).replace('T', ' ')}  ${fromUnits(BigInt(e.units))} USDC  ${label(e)}  ${e.url}`),
                 ].join('\n');
             },
         },

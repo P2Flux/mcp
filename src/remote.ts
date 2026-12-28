@@ -10,6 +10,7 @@ import { publicFetch } from './remote/net.js'
 import { PAGE_HTML, PAGE_JS } from './remote/page.js'
 import { quoteSite, UNTRUSTED } from './pay.js'
 import { tools } from './tools.js'
+import { usdcBalance } from './wallet.js'
 
 /**
  * P2Flux MCP, remote: for assistants that cannot run a program on the person's computer (ChatGPT,
@@ -35,6 +36,7 @@ const remote = createRemote({
   network, apiUrl, publicUrl, maxPrice, confirmAbove,
   ...(env.P2FLUX_REMOTE_SECRET && env.P2FLUX_REMOTE_SECRET.length >= 32 ? { secret: Buffer.from(env.P2FLUX_REMOTE_SECRET) } : {}),
   fetchPage: (url, headers) => publicFetch(url, headers, testMoney && env.P2FLUX_REMOTE_ALLOW_LOCAL === '1'),
+  balanceOf: (address) => usdcBalance({ network } as never, address as `0x${string}`, chain as never),
   verifySignature: (p, a, signature) =>
     chain.verifyTypedData({
       address: a.from as `0x${string}`,
@@ -83,7 +85,7 @@ const remoteTools = (owner: string) => ({
       const access = r.accessToken
         ? [`This payment also bought access to ${r.host}${r.accessUntil ? ` until ${r.accessUntil}` : ''}. Access token: ${r.accessToken} - give it as access_tokens to check_price and request_paid_page for other pages on ${r.host} to read them without paying. This service does not keep it; tell the user to keep it like a receipt.`]
         : []
-      return [`Paid ${r.price} USDC.${r.transaction ? ` Transaction: ${network.explorer}/tx/${r.transaction}` : ''}`, ...access, UNTRUSTED, '---', r.text].join('\n')
+      return [`${r.confirmed ? `Paid ${r.price} USDC.` : `${r.price} USDC was signed and sent. The site gave the page but did not confirm the payment.`}${r.transaction ? ` Transaction: ${network.explorer}/tx/${r.transaction}` : ''}`, ...access, UNTRUSTED, '---', r.text].join('\n')
     },
   },
 })

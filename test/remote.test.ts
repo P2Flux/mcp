@@ -20,23 +20,24 @@ const decode = (h: string) => JSON.parse(Buffer.from(h, 'base64').toString())
 const offer = (over: Record<string, unknown> = {}) => ({ scheme: 'exact', network: 'eip155:84532', asset: USDC, amount: '50000', payTo: VAULT, maxTimeoutSeconds: 300, extra: { name: 'USDC', version: '2', p2flux: { recipient: SELLER } }, ...over })
 
 const TOKEN = 'T'.repeat(43)
-function world(over: { accepts?: unknown[]; free?: boolean; paidStatus?: number; vault?: string | null; valid?: boolean; grants?: boolean; body402?: string } = {}) {
+function world(over: { accepts?: unknown[]; free?: boolean; paidStatus?: number; vault?: string | null; valid?: boolean; grants?: boolean; body402?: string; balance?: bigint; receipt?: unknown; freeBody?: string; paidBody?: string } = {}) {
   const calls: { url: string; headers: Record<string, string> }[] = []
   const clock = { now: 1_790_000_000_000 }
   const deps: RemoteDeps = {
     network, apiUrl: 'https://api.test', publicUrl: 'https://agent.test', maxPrice: 5_000_000n, now: () => clock.now,
     fetchPage: async (url, headers): Promise<Fetched> => {
       calls.push({ url, headers })
-      if (over.free) return { status: 200, headers: { 'content-type': 'text/html' }, body: 'FREE-TEXT' }
+      if (over.free) return { status: 200, headers: { 'content-type': 'text/html' }, body: over.freeBody ?? 'FREE-TEXT' }
       if (over.grants && (headers['p2flux-access-token'] ?? '').split(', ').includes(TOKEN)) return { status: 200, headers: { 'content-type': 'text/html' }, body: '<p>MEMBER-TEXT</p>' }
       if (!headers['payment-signature']) return { status: 402, headers: { 'payment-required': b64({ x402Version: 2, resource: { url }, accepts: over.accepts ?? [offer()] }) }, body: over.body402 ?? '{}' }
       const status = over.paidStatus ?? 200
-      if (status === 402) return { status, headers: { 'payment-required': b64({ error: 'invalid_exact_evm_insufficient_balance' }) }, body: '{}' }
+      if (status === 402) return { status, headers: { 'payment-required': b64({ error: 'invalid_exact_evm_insufficient_balance' }), ...(over.receipt ? { 'payment-response': b64(over.receipt) } : {}) }, body: '{}' }
       const access: Record<string, string> = over.grants ? { 'p2flux-access-token': TOKEN, 'p2flux-access-expires': '2026-11-01T23:59:59Z' } : {}
-      return { status, headers: { 'content-type': 'text/html', 'payment-response': b64({ success: true, transaction: `0x${'ab'.repeat(32)}` }), ...access }, body: '<p>PAID-SECRET</p><script>evil()</script>' }
+      return { status, headers: { 'content-type': 'text/html', 'payment-response': b64({ success: true, transaction: `0x${'ab'.repeat(32)}` }), ...access }, body: over.paidBody ?? '<p>PAID-SECRET</p><script>evil()</script>' }
     },
     api: (async () => (over.vault === null ? new Response('{}', { status: 400 }) : Response.json({ pay_to: over.vault ?? VAULT }))) as unknown as typeof fetch,
     verifySignature: async () => over.valid ?? true,
+    ...(over.balance === undefined ? {} : { balanceOf: async () => over.balance! }),
   }
   return { remote: createRemote(deps), calls, clock }
 }
@@ -69,7 +70,7 @@ test('request: only P2Flux sellers, only USDC on this network, only within the c
     ['P2Flux does not know the wallet', { vault: null }, /not paid through P2Flux/],
     ['another token', { accepts: [offer({ asset: '0x00000000000000000000000000000000000000cc' })] }, /not in USDC/],
     ['another network', { accepts: [offer({ network: 'eip155:1' })] }, /not in USDC/],
-    ['no token name to sign with', { accepts: [offer({ extra: { p2flux: { recipient: SELLER } } })] }, /cannot be shown/],
+    ['no token name to sign with', { accepts: [offer({ extra: { p2flux: { recipient: SELLER } } })] }, /cannot be paid here/],
     ['above what this service pays', { accepts: [offer({ amount: '5000001' })] }, /above the 5\.00 USDC/],
     ['not an amount', { accepts: [offer({ amount: '-5' })] }, /not in USDC/],
   ]
@@ -115,7 +116,7 @@ test('approve: the page is paid with exactly what was offered and signed, once; 
   const w = world()
   const r = await opened(w)
   assert.deepEqual(w.remote.result(r.id, r.claim), { state: 'waiting', link: r.link, price: '0.05' })
-  assert.deepEqual(await w.remote.approve(r.id, auth(w)), { paid: true, transaction: `0x${'ab'.repeat(32)}` })
+  assert.deepEqual(await w.remote.approve(r.id, auth(w)), { paid: true, confirmed: true, transaction: `0x${'ab'.repeat(32)}` })
   const sent = decode(w.calls[1]!.headers['payment-signature']!)
   assert.deepEqual(sent.accepted, offer())
   assert.deepEqual(sent.payload, auth(w))
@@ -132,16 +133,62 @@ test('approve: the page is paid with exactly what was offered and signed, once; 
   assert.equal(w.remote.data(r.id).state, 'paid')
 })
 
-test('approve: refused by the site - nothing was paid and the person may try again; a broken site closes the request', async () => {
+test('approve: whatever the site answers but the page - 402 too - closes the request: it holds a signature it may still collect', async () => {
   const w = world({ paidStatus: 402 })
   const r = await opened(w)
-  await assert.rejects(w.remote.approve(r.id, auth(w)), /refused \(invalid_exact_evm_insufficient_balance\).*Nothing was paid/)
-  assert.equal(w.remote.result(r.id, r.claim).state, 'waiting')
+  await assert.rejects(w.remote.approve(r.id, auth(w)), /HTTP 402 to the paid request \(invalid_exact_evm_insufficient_balance\).*NOT CONFIRMED/)
+  assert.equal(w.remote.result(r.id, r.claim).state, 'failed')
+  await assert.rejects(w.remote.approve(r.id, auth(w)), /closed/)
+  assert.equal(w.calls.length, 2, 'the site got one signature, not two')
   const broken = world({ paidStatus: 500 })
   const b = await opened(broken)
   await assert.rejects(broken.remote.approve(b.id, auth(broken)), /HTTP 500/)
   assert.equal(broken.remote.result(b.id, b.claim).state, 'failed')
   await assert.rejects(broken.remote.approve(b.id, auth(broken)), /closed/)
+})
+
+test('approve: a wallet that cannot cover the price sends nothing to the site and may try again; a pending settlement names its transaction', async () => {
+  const w = world({ balance: 49_999n })
+  const r = await opened(w)
+  await assert.rejects(w.remote.approve(r.id, auth(w)), /holds 0\.049999 USDC.*not sent to the site; nothing was paid/)
+  assert.equal(w.calls.length, 1)
+  assert.equal(w.remote.result(r.id, r.claim).state, 'waiting')
+  const pending = world({ paidStatus: 402, receipt: { success: false, errorReason: 'settlement_pending', transaction: `0x${'ab'.repeat(32)}` } })
+  const p = await opened(pending)
+  await assert.rejects(pending.remote.approve(p.id, auth(pending)), /settlement_pending.*NOT CONFIRMED.*may still go through: https:\/\/sepolia\.basescan\.org\/tx\/0xabab/)
+})
+
+test('a second request for the same page sends no second signature of that wallet while the first may still be collected; the result outlives the request', async () => {
+  const w = world({ paidStatus: 402 })
+  const a = await opened(w)
+  await assert.rejects(w.remote.approve(a.id, auth(w)), /NOT CONFIRMED/)
+  const b = await opened(w)
+  const sent = () => w.calls.filter((c) => c.headers['payment-signature']).length
+  await assert.rejects(w.remote.approve(b.id, auth(w)), /may still be collected.*not sent/)
+  assert.equal(sent(), 1)
+  assert.equal(w.remote.result(b.id, b.claim).state, 'waiting')
+  w.clock.now += 301_000
+  await assert.rejects(w.remote.approve(b.id, auth(w)), /NOT CONFIRMED/)
+  assert.equal(sent(), 2)
+  const paid = world()
+  const p = await opened(paid)
+  paid.clock.now += 14 * 60_000
+  await paid.remote.approve(p.id, auth(paid))
+  paid.clock.now += 10 * 60_000
+  assert.equal(paid.remote.result(p.id, p.claim).state, 'paid')
+})
+
+test('a 200 that asks for payment is no page, before the payment and after it; the cheapest offer is the one shown', async () => {
+  const request = JSON.stringify({ x402Version: 1, accepts: [{ scheme: 'exact' }] })
+  const w = world({ free: true, freeBody: request })
+  await assert.rejects(w.remote.request(URL_, undefined), /request for payment instead of the page/)
+  await assert.rejects(w.remote.price(URL_), /request for payment instead of the page/)
+  const after = world({ paidBody: request })
+  const r = await opened(after)
+  await assert.rejects(after.remote.approve(r.id, auth(after)), /another request for payment/)
+  assert.equal(after.remote.result(r.id, r.claim).state, 'failed')
+  const many = world({ accepts: [offer({ amount: '900000' }), offer({ amount: '10000', extra: { name: 'USDC', version: '2', assetTransferMethod: 'permit2', p2flux: { recipient: SELLER } } }), offer()] })
+  assert.equal((await opened(many)).price, '0.05')
 })
 
 test('requests expire, and an id that was never issued opens nothing', async () => {
@@ -254,7 +301,7 @@ test('a large payment (a subscription) needs the person twice: a budget given to
   assert.equal(shown.says, '30 days of picks by A')
   const signed = auth(w, { value: '499000000' })
   await assert.rejects(w.remote.approve(id, signed), /confirm on the page/)
-  assert.deepEqual(await w.remote.approve(id, { ...signed, confirmed: true }), { paid: true })
+  assert.deepEqual(await w.remote.approve(id, { ...signed, confirmed: true }), { paid: true, confirmed: false })
 })
 
 // --- review 2026-10-08 -------------------------------------------------------------------------------

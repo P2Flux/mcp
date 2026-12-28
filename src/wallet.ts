@@ -3,6 +3,7 @@ import { join } from 'node:path'
 import { createPublicClient, http, parseAbi, type Hex } from 'viem'
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts'
 import type { Config } from './config.js'
+import { entries, isOpen, isUnproven, resolve } from './ledger.js'
 
 /**
  * The wallet: one private key in one file on this computer, readable only by this user. It is never
@@ -38,8 +39,52 @@ export const exportKey = (config: Config): Hex => readKey(config)
 
 export const chainClient = (config: Config) => createPublicClient({ chain: config.network.chain, transport: http(config.rpcUrl) })
 
-export async function usdcBalance(config: Config, address: Hex): Promise<bigint> {
-  return chainClient(config).readContract({
+/** For questions asked on the way to a payment: a slow RPC must not hold it up for long. */
+const quickClient = (config: Config) => createPublicClient({ chain: config.network.chain, transport: http(config.rpcUrl, { timeout: 5_000, retryCount: 1 }) })
+
+/**
+ * Ask the chain about signed payments it has not settled yet, also those a site gave a receipt for. USDC remembers every authorization
+ * it has collected, so a FINALIZED block gives a certain answer: used - the money moved; not used in a block at or
+ * after its expiry - it can never move. Anything else (not final yet, no RPC, another chain) changes
+ * nothing: the payment stays open and keeps counting.
+ */
+export async function reconcile(config: Config): Promise<void> {
+  // The same log can hold test and live payments: only those of this network can be asked about here.
+  // Those nobody confirmed first, then the ones that expire first: a pile of small ones cannot hide the rest.
+  const open = entries(config).filter((e) => isUnproven(e) && e.auth?.network === config.network.caip)
+    .sort((a, b) => Number(isOpen(b)) - Number(isOpen(a)) || a.auth!.validBefore - b.auth!.validBefore).slice(0, 300)
+  if (!open.length) return
+  try {
+    const chain = quickClient(config)
+    const [id, block] = await Promise.all([chain.getChainId(), chain.getBlock({ blockTag: 'finalized' })])
+    if (id !== config.network.chain.id) return
+    const outcomes = new Map<string, 'collected' | 'failed'>()
+    // One call for all of them, read in the finalized block itself.
+    const used = await chain.multicall({
+      blockNumber: block.number,
+      batchSize: 0,
+      contracts: open.map(({ auth }) => ({
+        address: config.network.usdc,
+        abi: parseAbi(['function authorizationState(address,bytes32) view returns (bool)']),
+        functionName: 'authorizationState' as const,
+        args: [auth!.from as Hex, auth!.nonce as Hex] as const,
+      })),
+    })
+    open.forEach(({ auth }, i) => {
+      if (used[i]?.result === true) outcomes.set(auth!.nonce, 'collected')
+      else if (used[i]?.result === false && block.timestamp >= BigInt(auth!.validBefore)) outcomes.set(auth!.nonce, 'failed')
+    })
+    resolve(config, outcomes)
+  } catch {
+    /* not known: stays open */
+  }
+}
+
+/** The balance, or null when it cannot be read quickly. */
+export const quickBalance = (config: Config, address: Hex) => usdcBalance(config, address, quickClient(config)).catch(() => null)
+
+export async function usdcBalance(config: Config, address: Hex, client = chainClient(config)): Promise<bigint> {
+  return client.readContract({
     address: config.network.usdc,
     abi: parseAbi(['function balanceOf(address) view returns (uint256)']),
     functionName: 'balanceOf',

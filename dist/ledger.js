@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync, statSync, rmSync } from 'node:fs';
+import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, writeFileSync, statSync, rmSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 const path = (config) => join(config.dir, 'spending.json');
@@ -59,11 +59,62 @@ function save(config, list) {
     // push the big ones out of the day's window.
     const newest = list.reduce((m, e) => Math.max(m, e.at), 0);
     const cutoff = newest - 7 * DAY_MS;
-    writeFileSync(tmp, JSON.stringify(list.filter((e) => e.at >= cutoff).slice(-50_000)), { mode: 0o600 });
+    // On the disk, name and all, before a signature leaves: a power cut must not forget it either.
+    const fd = openSync(tmp, 'w', 0o600);
+    try {
+        writeFileSync(fd, JSON.stringify(list.filter((e) => e.at >= cutoff).slice(-50_000)));
+        fsyncSync(fd);
+    }
+    finally {
+        closeSync(fd);
+    }
     renameSync(tmp, path(config));
+    try {
+        const dir = openSync(config.dir, 'r');
+        try {
+            fsyncSync(dir);
+        }
+        finally {
+            closeSync(dir);
+        }
+    }
+    catch {
+        /* Windows cannot sync a folder */
+    }
 }
-/** Money that left the wallet in the last 24 hours: payments and prepaid deposits, not vouchers (those spend a deposit already counted). */
-export const spentToday = (list, now = Date.now()) => list.filter((e) => now - e.at < DAY_MS && e.kind !== 'voucher' && e.kind !== 'refund').reduce((sum, e) => sum + BigInt(e.units), 0n);
+/** A signature can be collected until it expires, so its 24 hours start there and not when it was signed. */
+const inWindow = (e, now) => now - Math.max(e.at, (e.auth?.validBefore ?? 0) * 1000) < DAY_MS;
+/**
+ * Money that left the wallet in the last 24 hours, or that a site can still collect: payments and prepaid
+ * deposits, confirmed or not. Not vouchers (those spend a deposit already counted), nor what the chain shows as failed.
+ */
+export const spentToday = (list, now = Date.now()) => list.filter((e) => inWindow(e, now) && e.kind !== 'voucher' && e.kind !== 'refund' && e.kind !== 'failed').reduce((sum, e) => sum + BigInt(e.units), 0n);
+/** Signed (or being signed), and nobody knows yet whether it was collected. */
+export const isOpen = (e) => e.kind === 'unconfirmed' || e.kind === 'reserved';
+/** A reservation without a signature belongs to a payment being made right now, or to a process that died before it signed. */
+const IN_FLIGHT_MS = 120_000;
+/** Signed, and only the chain can still tell what became of it: a site's receipt is the site's word. */
+export const isUnproven = (e) => !!e.auth && !e.onChain && e.kind !== 'failed';
+/**
+ * An earlier payment for this page that bought nothing and that the chain has not settled either way: a second
+ * one must not be signed beside it. A receipt without the page does not open the way: a site could make one up
+ * each time. Nor does a voucher from the prepaid balance: the site may have raised what it was charged.
+ */
+export const openPaymentFor = (list, url, now = Date.now()) => list.find((e) => e.url === url && !e.delivered && inWindow(e, now) &&
+    (isUnproven(e) || e.kind === 'unconfirmed' || (e.kind === 'voucher' && !!e.unconfirmed) || (e.kind === 'reserved' && now - e.at < IN_FLIGHT_MS)));
+/** A prepaid deposit at this site that nobody confirmed: another one must not be made beside it. */
+export const openDepositAt = (list, host, now = Date.now()) => list.some((e) => !!e.deposit && isOpen(e) && inWindow(e, now) && URL.canParse(e.url) && new URL(e.url).host === host);
+/** Write down what the chain says about open payments: collected, or never to be collected. */
+export function resolve(config, outcomes) {
+    if (!outcomes.size)
+        return;
+    withLock(config, () => save(config, entries(config).map((e) => {
+        const outcome = isUnproven(e) ? outcomes.get(e.auth.nonce) : undefined;
+        if (!outcome)
+            return e;
+        return outcome === 'failed' ? { ...e, kind: 'failed' } : { ...e, kind: e.deposit || e.kind === 'deposit' ? 'deposit' : 'exact', onChain: true };
+    })));
+}
 /** Why a page payment of `units` may not leave the wallet now, or null. (Deposits are bounded by the prepaid cap, in depositFor.) */
 export function refusal(config, units, list, now = Date.now()) {
     if (units > config.perPayment)
@@ -118,12 +169,13 @@ export function rememberAccess(config, host, token, expires, now = Date.now()) {
     return until;
 }
 /**
- * Reserve before paying; returns a function that replaces the reservation with what happened.
+ * Reserve before paying; returns a function that replaces the reservation with what happened, and
+ * `signed`, which adds what is about to be signed to the reservation before the signature is used.
  * `refuse` sees the log under the lock and answers why this money may not leave (it is then thrown and
  * nothing is reserved): a limit checked outside the lock lets two processes both pass it.
  */
-export function reserve(config, url, units, now = Date.now(), refuse) {
-    const reservation = { at: now, url, units: units.toString(), kind: 'reserved', id: randomUUID() };
+export function reserve(config, url, units, now = Date.now(), refuse, deposit = false) {
+    const reservation = { at: now, url, units: units.toString(), kind: 'reserved', id: randomUUID(), ...(deposit ? { deposit: true } : {}) };
     withLock(config, () => {
         const list = entries(config);
         const why = refuse?.(list);
@@ -131,8 +183,7 @@ export function reserve(config, url, units, now = Date.now(), refuse) {
             throw new Error(why);
         save(config, [...list, reservation]);
     });
-    return (outcome) => withLock(config, () => {
-        const current = entries(config).filter((e) => !(e.kind === 'reserved' && e.id === reservation.id));
-        save(config, [...current, ...outcome]);
-    });
+    // By id, whatever its kind: another process may have asked the chain about it meanwhile (resolve).
+    const replace = (outcome) => withLock(config, () => save(config, [...entries(config).filter((e) => e.id !== reservation.id), ...outcome]));
+    return Object.assign(replace, { signed: (what) => replace([Object.assign(reservation, what)]) });
 }

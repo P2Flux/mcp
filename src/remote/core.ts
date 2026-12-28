@@ -1,6 +1,6 @@
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
 import { fromUnits, toUnits, type Config } from '../config.js'
-import { MAX_TEXT, offerText, offersFrom, previewFrom, quoteSite, toText, type Preview } from '../pay.js'
+import { asksForPayment, cheapestExact, MAX_TEXT, NOT_THE_PAGE, offerText, offersFrom, previewFrom, quoteSite, receiptFrom, refusalCode, signable, toText, type Preview } from '../pay.js'
 import { ACCESS_TOKEN } from '../ledger.js'
 import type { Fetched } from './net.js'
 
@@ -53,6 +53,10 @@ type Pending = {
   owner: string
   text?: string
   transaction?: string
+  /** The site's receipt says the payment settled. */
+  confirmed?: boolean
+  /** The payment sent to the site: who signed it, and until when (ms) it can be collected. */
+  sent?: { from: string; until: number }
   error?: string
   /** Sent back to the site with the payment: tokens it gave the person earlier. */
   tokens: string[]
@@ -73,6 +77,8 @@ export type RemoteDeps = {
   fetchPage: (url: string, headers: Record<string, string>) => Promise<Fetched>
   /** Does `signature` authorize this transfer from `authorization.from`? (EOA and smart wallets: viem's verifyTypedData.) */
   verifySignature: (p: Pending, authorization: Authorization, signature: string) => Promise<boolean>
+  /** USDC units an address holds, so that a payment it cannot cover is not sent to the site. */
+  balanceOf?: (address: string) => Promise<bigint>
   api?: typeof fetch
   now?: () => number
   /** Signs the access tokens handed to assistants to their site. Set it (P2FLUX_REMOTE_SECRET) so they survive a restart. */
@@ -128,13 +134,14 @@ export function createRemote(deps: RemoteDeps) {
   const confirmAbove = deps.confirmAbove ?? 5_000_000n
   async function offerOf(url: string, maxPrice: bigint | null, tokens: string[] = [], requireBudget = false): Promise<{ free: true; text: string } | { free: false; units: bigint; requirement: Requirement; resource: unknown; says?: string; preview?: Preview }> {
     const res = await deps.fetchPage(url, headersFor(tokens))
+    if (res.status >= 200 && res.status < 300 && asksForPayment(res.body, res.headers['payment-required'])) throw new Error(NOT_THE_PAGE)
     if (res.status >= 200 && res.status < 300) return { free: true, text: toText(res.body, res.headers['content-type'] ?? '').slice(0, MAX_TEXT) }
     if (res.status !== 402) throw new Error(`the site answered HTTP ${res.status}`)
     const header = res.headers['payment-required'] ?? null
-    const exact = offersFrom(config, header).find((o) => o.scheme === 'exact')
+    const exact = cheapestExact(offersFrom(config, header))
     if (!exact || !header) throw new Error(`this page asks for payment, but not in USDC on ${deps.network.label} - it cannot be paid here`)
     const doc = JSON.parse(Buffer.from(header, 'base64').toString('utf8')) as { accepts: Requirement[]; resource?: unknown }
-    const requirement = doc.accepts.find((a) => a?.scheme === 'exact' && a.network === deps.network.caip && same(a.asset, deps.network.usdc) && a.amount === exact.units.toString())
+    const requirement = doc.accepts.find((a) => a?.scheme === 'exact' && a.network === deps.network.caip && same(a.asset, deps.network.usdc) && a.amount === exact.units.toString() && a.payTo === exact.payTo && signable(a))
     if (!requirement || !ADDRESS.test(String(requirement.payTo)) || typeof requirement.extra?.name !== 'string' || typeof requirement.extra?.version !== 'string') throw new Error('this page asks for payment in a form that cannot be shown to you safely')
     if (exact.units > deps.maxPrice) throw new Error(`this page costs ${fromUnits(exact.units)} USDC, above the ${fromUnits(deps.maxPrice)} USDC this service pays at most. Nothing was paid.`)
     if (maxPrice !== null && exact.units > maxPrice) throw new Error(`this page costs ${fromUnits(exact.units)} USDC, above the maximum of ${fromUnits(maxPrice)} given for it. Nothing was paid.`)
@@ -179,7 +186,7 @@ export function createRemote(deps: RemoteDeps) {
         // Opened by a token: the assistant cannot send it itself, so the text comes back here - but only
         // for a page that is not public anyway (this is not a general page fetcher).
         const bare = await deps.fetchPage(url, headersFor([]))
-        return bare.status === 402 ? { free: true as const, text: o.text } : { free: true as const }
+        return bare.status === 402 || asksForPayment(bare.body, bare.headers['payment-required']) ? { free: true as const, text: o.text } : { free: true as const }
       }
       sweep()
       /* Full means full: a request that was approved and paid keeps its result until it expires. Evicting
@@ -233,45 +240,49 @@ export function createRemote(deps: RemoteDeps) {
         typeof a.nonce !== 'string' || !/^0x[0-9a-fA-F]{64}$/.test(a.nonce)
       ) throw new Error('the signature is not for the payment that was shown')
       const authorization = a as Authorization
+      /* From here the site may hold the signature, so whatever it answers but the page closes the request:
+       * asking the person to sign again beside a payment that can still be collected would charge them twice. */
+      const closed = (what: string): never => {
+        p.state = 'failed'
+        p.error = p.confirmed
+          ? `${what}. The site confirmed the payment of ${fromUnits(p.units)} USDC${p.transaction ? ` (${deps.network.explorer}/tx/${p.transaction})` : ''}. Do not pay for this page again without asking the user.`
+          : `${what}. The payment of ${fromUnits(p.units)} USDC was signed and sent, and is NOT CONFIRMED: the site may still collect it until ${new Date(until * 1000).toISOString().slice(0, 16).replace('T', ' ')} UTC.${p.transaction ? ` The transaction the site names, which may still go through: ${deps.network.explorer}/tx/${p.transaction}.` : ''} Do not approve a payment for this page again before then, and check the wallet's history first.`
+        throw new Error(p.error)
+      }
       // Taken before anything is awaited: a second approval arriving meanwhile finds it closed.
       p.state = 'paying'
       if (!(await deps.verifySignature(p, authorization, signature).catch(() => false))) {
         p.state = 'waiting'
         throw new Error('the signature is not valid for this wallet')
       }
+      const balance = (await deps.balanceOf?.(authorization.from).catch(() => null)) ?? null
+      if (balance !== null && balance < p.units) {
+        p.state = 'waiting'
+        throw new Error(`this wallet holds ${fromUnits(balance)} USDC on ${deps.network.label}, less than the price. The payment was not sent to the site; nothing was paid.`)
+      }
 
+      const other = [...open.values()].find((o) => o !== p && o.url.split('#')[0] === p.url.split('#')[0] && o.sent && o.sent.until > now() && same(o.sent.from, authorization.from) && o.state !== 'paid')
+      if (other) {
+        p.state = 'waiting'
+        throw new Error(`an earlier payment from this wallet for this page brought no page and may still be collected until ${new Date(other.sent!.until).toISOString().slice(0, 16).replace('T', ' ')} UTC. This second one was not sent to the site.`)
+      }
+      p.sent = { from: authorization.from, until: until * 1000 }
+      // Kept for its full time from here: what was just paid for must not expire with the request.
+      p.created = now()
       const payment = Buffer.from(JSON.stringify({ x402Version: 2, accepted: p.requirement, payload: { signature, authorization }, resource: p.resource })).toString('base64')
       let res: Fetched
       try {
         res = await deps.fetchPage(p.url, headersFor(p.tokens, { 'payment-signature': payment }))
       } catch (err) {
         // Whether the site took the payment is not known: closed, not retried with the same signature.
-        p.state = 'failed'
-        p.error = `the site did not answer after the payment was sent: ${(err as Error).message}`
-        throw new Error(p.error)
+        return closed(`the site did not answer after the payment was sent: ${(err as Error).message}`)
       }
-      try {
-        const t = (JSON.parse(Buffer.from(res.headers['payment-response'] ?? '', 'base64').toString('utf8')) as { transaction?: unknown }).transaction
-        if (typeof t === 'string' && /^0x[0-9a-fA-F]{64}$/.test(t)) p.transaction = t
-      } catch {
-        /* no receipt */
-      }
-      if (res.status === 402) {
-        // Refused before any money moved: the person may try again (another wallet, more USDC).
-        p.state = 'waiting'
-        let reason = ''
-        try {
-          reason = String((JSON.parse(Buffer.from(res.headers['payment-required'] ?? '', 'base64').toString('utf8')) as { error?: unknown }).error ?? '').slice(0, 120)
-        } catch {
-          /* no reason given */
-        }
-        throw new Error(`the payment was refused${reason ? ` (${reason.replace(/[^a-z0-9_ -]/gi, '')})` : ''}. Is there enough USDC on ${deps.network.label} in this wallet? Nothing was paid.`)
-      }
-      if (res.status < 200 || res.status >= 300) {
-        p.state = 'failed'
-        p.error = `the site answered HTTP ${res.status} to the paid request`
-        throw new Error(p.error)
-      }
+      const receipt = receiptFrom(res.headers['payment-response'], deps.network.caip, authorization.from)
+      if (receipt.transaction) p.transaction = receipt.transaction
+      p.confirmed = receipt.confirmed
+      const reason = receipt.reason ?? refusalCode(res.headers['payment-required'])
+      if (res.status < 200 || res.status >= 300) return closed(`the site answered HTTP ${res.status} to the paid request${reason ? ` (${reason})` : ''}`)
+      if (asksForPayment(res.body, null)) return closed('the site answered the paid request with another request for payment instead of the page')
       p.text = toText(res.body, res.headers['content-type'] ?? '').slice(0, MAX_TEXT)
       const token = res.headers['p2flux-access-token']
       if (typeof token === 'string' && ACCESS_TOKEN.test(token)) {
@@ -280,14 +291,14 @@ export function createRemote(deps: RemoteDeps) {
         if (Number.isFinite(until)) p.accessUntil = new Date(until).toISOString().slice(0, 10)
       }
       p.state = 'paid'
-      return { paid: true, ...(p.transaction ? { transaction: p.transaction } : {}) }
+      return { paid: true, confirmed: p.confirmed, ...(p.transaction ? { transaction: p.transaction } : {}) }
     },
 
     /** For the assistant: the page, once the person has approved. */
     result(id: string, claim: string) {
       const p = get(id)
       if (typeof claim !== 'string' || claim.length !== p.claim.length || !timingSafeEqual(Buffer.from(claim), Buffer.from(p.claim))) throw new Error('this claim does not belong to that payment request')
-      if (p.state === 'paid') return { state: 'paid' as const, text: p.text ?? '', price: fromUnits(p.units), ...(p.transaction ? { transaction: p.transaction } : {}), ...(p.accessToken ? { accessToken: p.accessToken, accessUntil: p.accessUntil ?? '', host: new URL(p.url).host } : {}) }
+      if (p.state === 'paid') return { state: 'paid' as const, confirmed: p.confirmed === true, text: p.text ?? '', price: fromUnits(p.units), ...(p.transaction ? { transaction: p.transaction } : {}), ...(p.accessToken ? { accessToken: p.accessToken, accessUntil: p.accessUntil ?? '', host: new URL(p.url).host } : {}) }
       if (p.state === 'failed') return { state: 'failed' as const, error: p.error ?? 'the payment failed' }
       return { state: 'waiting' as const, link: `${deps.publicUrl}/approve/${p.id}`, price: fromUnits(p.units) }
     },

@@ -15,10 +15,11 @@ import { checkPrice, depositFor, depositMultiplier, checkedUrl, offersFrom, plai
 import { tools } from '../src/tools.js'
 import { account, walletExists } from '../src/wallet.js'
 
-const cfg = (env: Record<string, string> = {}) => loadConfig({ P2FLUX_MCP_DIR: mkdtempSync(join(tmpdir(), 'p2flux-mcp-')), ...env } as never)
+// No test asks a real chain: the RPC is a port where nobody listens, unless a test brings its own.
+const cfg = (env: Record<string, string> = {}) => loadConfig({ P2FLUX_RPC_URL: 'http://127.0.0.1:9', P2FLUX_MCP_DIR: mkdtempSync(join(tmpdir(), 'p2flux-mcp-')), ...env } as never)
 const USDC = '0x036CbD53842c5426634e7929541eC2318f3dCF7e'
 const b64 = (v: unknown) => Buffer.from(JSON.stringify(v)).toString('base64')
-const offer = (over: Record<string, unknown> = {}) => ({ scheme: 'exact', network: 'eip155:84532', asset: USDC, amount: '50000', payTo: '0x00000000000000000000000000000000000000aa', ...over })
+const offer = (over: Record<string, unknown> = {}) => ({ scheme: 'exact', network: 'eip155:84532', asset: USDC, amount: '50000', payTo: '0x00000000000000000000000000000000000000aa', maxTimeoutSeconds: 300, extra: { name: 'USDC', version: '2' }, ...over })
 const site = (required: unknown, calls: string[] = []) =>
   (async (input: RequestInfo | URL, init?: RequestInit) => {
     const req = new Request(input, init)
@@ -345,7 +346,7 @@ test('a site cannot steer the wallet into Permit2 or an approval: such offers ar
   account(c, true)
   const calls: string[] = []
   const permit2 = { accepts: [offer({ extra: { name: 'USDC', version: '2', assetTransferMethod: 'permit2' } })], extensions: { erc20ApprovalGasSponsoring: { info: {} } } }
-  await assert.rejects(readPaid(c, 'https://news.example/a', null, site(permit2, calls)), /could not be made|refused|no payment/i)
+  await assert.rejects(readPaid(c, 'https://news.example/a', null, site(permit2, calls)), /cannot be paid from this wallet/)
   assert.equal(calls.filter((l) => l.includes('PAID')).length, 0, 'nothing was signed')
   assert.equal(entries(c).length, 0, 'nothing was reserved')
 })
