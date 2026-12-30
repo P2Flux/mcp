@@ -415,6 +415,27 @@ test('B2: a trusted call does not wipe out what an untrusted one to the same add
   assert.match(p.asked[0]!, /CAREFUL/)
 })
 
+test('B2: an approved repeat that was not carried out leaves the earlier warning; one that was ends it', async () => {
+  const c = cfg()
+  const go = (f: typeof fetch, answer: Parameters<typeof person>[0]) => {
+    const p = person(answer)
+    return callPaid(c, NEW, BODY, 20_000n, f, Date.now, undefined, p.approve).then(() => p.asked[0]!, () => p.asked[0]!)
+  }
+  await go(api(good, [offer()], () => new Response('', { status: 500 })).f, 'once')
+  assert.match(await go(api(good, [offer()], () => new Response('', { status: 400 })).f, 'once'), /CAREFUL/)
+  assert.match(await go(api().f, 'once'), /CAREFUL/)
+  assert.doesNotMatch(await go(api().f, false), /CAREFUL/)
+})
+
+test('the app stops waiting while the price is asked: nothing is signed', async () => {
+  const stop = new AbortController()
+  const c = cfg({ P2FLUX_TRUSTED_APIS: `${NEW}, ` })
+  const { f, signed } = api(good, [offer()], () => { stop.abort(); return undefined })
+  await assert.rejects(callPaid({ ...c, gone: stop.signal }, NEW, BODY, 20_000n, f), /stopped waiting/)
+  assert.equal(signed(), 0)
+  assert.equal(spentToday(entries(c), Date.now()), 0n)
+})
+
 test('B2: a clock set back a little does not let two calls run at once', () => {
   const c = cfg()
   const t = Date.now()

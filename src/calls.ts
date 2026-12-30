@@ -82,8 +82,8 @@ export async function authorize(config: Config, url: URL, body: string, maxPrice
   return { trusted: false, ...(earlier ? { over: earlier.id } : {}) }
 }
 
-/** What the payment flow reports: a request leaves now, or the last one got a clear answer. */
-export type Guard = { sending: () => void; answered: () => void }
+/** What the payment flow reports: a request leaves now, or the last one got a clear answer (`done`: with what was asked for). */
+export type Guard = { sending: () => void; answered: (done?: boolean) => void }
 
 /**
  * Written down before the first byte leaves, across processes and restarts. One call at a time to an address. After one
@@ -101,7 +101,7 @@ export function begin(config: Config, address: string, how: { trusted: boolean; 
       writeDurably(config, 'calls.json', mark ? { ...others, [address]: mark } : others)
       return true
     })
-  // A trusted call answers for itself only: what an untrusted one before it left open stays open.
+  // What an untrusted call left open stays open, unless the person approved this one in its place and it was done.
   let before: Mark | null = null
   const mine = (state: Mark['state']): Mark => ({ id, at: now(), state, ...(how.trusted && !before ? { trusted: true } : {}) })
   withLock(config, () => {
@@ -112,14 +112,14 @@ export function begin(config: Config, address: string, how: { trusted: boolean; 
     if (last && fresh && last.state === 'sending') throw new Error('another call to this address is being made. This one was not sent. Wait until that one has finished.')
     if (last && fresh && how.trusted) throw new Error('a call to this address a moment ago got no clear answer and may have been carried out. This one was not sent. Tell the user; do not call again unless they ask for it.')
     if (last && !how.trusted && last.id !== how.over) throw new Error(`a call to this address on ${when(last.at)} got no clear answer and may have been carried out. This one was not sent; tell the user.`)
-    if (last && how.trusted && !last.trusted) before = last
+    if (last && !last.trusted) before = last
     writeDurably(config, 'calls.json', { ...all, [address]: mine('sending') })
   })
   return {
     sending: () => {
       if (!put(mine('sending'))) throw new Error('this call waited too long and another one was made to this address meanwhile. This one was not paid.')
     },
-    answered: () => void put(before),
+    answered: (done = false) => void put(done && !how.trusted ? null : before),
     unclear: () => void put(mine('unclear')),
   }
 }

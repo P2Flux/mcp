@@ -58,7 +58,7 @@ const calls = callFetch(config.network.chain.testnet === true);
 for (const [name, tool] of Object.entries(tools(config, fetch, undefined, undefined, calls))) {
     server.registerTool(name, { description: tool.description, inputSchema: tool.input }, (async (args, { signal }) => {
         try {
-            const run = tools(config, fetch, askFor(signal), approveFor(signal), calls)[name].run;
+            const run = tools({ ...config, gone: signal }, fetch, askFor(signal), approveFor(signal), calls)[name].run;
             return { content: [{ type: 'text', text: await run(args) }] };
         }
         catch (err) {

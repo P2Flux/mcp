@@ -371,7 +371,7 @@ export async function readPaid(config: Config, input: string, maxPrice: bigint |
       if (err.message === NOT_THE_PAGE) call?.guard.answered()
       throw call && err.message !== NOT_THE_PAGE ? new Error(`${plainText(err.message, 200)}. ${CALL_UNCLEAR}`) : err
     })
-    call?.guard.answered()
+    call?.guard.answered(true)
     return free
   }
   await first.body?.cancel()
@@ -426,7 +426,11 @@ export async function readPaid(config: Config, input: string, maxPrice: bigint |
    * writes a transfer down before it exists: what is signed is known here even if the process dies next. */
   const paying = (scheme: 'exact' | 'batch-settlement', amount: bigint, payTo: string, allow: (m: Typed) => void, onDeposit?: (ctx: DepositContext) => bigint, minDeposit = 0n) => {
     const signer = toClientEvmSigner(
-      { address: wallet.address, signTypedData: async (m: Typed) => (allow(m), wallet.signTypedData(m as never)) } as never,
+      { address: wallet.address, signTypedData: async (m: Typed) => {
+        if (config.gone?.aborted) throw new Error('the app stopped waiting for this call. Nothing was paid.')
+        allow(m)
+        return wallet.signTypedData(m as never)
+      } } as never,
       chainClient(config) as never,
     )
     // The library's own cap (1 USDC by default) set to exactly the price checked above: no more, and
@@ -602,7 +606,7 @@ export async function readPaid(config: Config, input: string, maxPrice: bigint |
   const { confirmed: sure, transaction } = s.receipt
   const signedAuth = auth as Auth
   record(() => settle([{ at: now(), url: page, units: price.toString(), kind: sure ? 'exact' : 'unconfirmed', auth: signedAuth, ...(transaction ? { transaction } : {}), ...(s.delivered ? { delivered: true as const } : {}) }]))
-  if (s.delivered) call?.guard.answered()
+  if (s.delivered) call?.guard.answered(true)
   if (!s.delivered) {
     if (!sure) throw notConfirmed(s, price, auth)
     throw paidForNothing(s, price)
@@ -624,12 +628,13 @@ export async function callPaid(config: Config, input: string, body: string, maxP
   const how = await authorize(config, url, body, maxPrice, approve)
   const mark = begin(config, addressOf(url), how, now)
   let clear = false
-  const guard: Guard = { sending: () => { clear = false; mark.sending() }, answered: () => { clear = true } }
+  let done = false
+  const guard: Guard = { sending: () => { clear = false; mark.sending() }, answered: (d = false) => { clear = true; done = d } }
   try {
     return await readPaid(config, input, maxPrice, f, now, ask, { body, guard })
   } finally {
     // A mark that cannot be changed now stays: the next call is then asked about, which is the safe side.
-    try { clear ? mark.answered() : mark.unclear() } catch { /* stays */ }
+    try { clear ? mark.answered(done) : mark.unclear() } catch { /* stays */ }
   }
 }
 

@@ -25,7 +25,8 @@ const NETWORKS = {
   live: { chain: base, caip: 'eip155:8453', usdc: '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913', api: 'https://api.p2flux.com', pay: 'https://pay.p2flux.com', explorer: 'https://basescan.org', label: 'Base (real USDC)' },
 } as const
 
-export type Config = ReturnType<typeof loadConfig>
+/** `gone`: set for one tool call, when the app that asked stops waiting. Nothing is signed after that. */
+export type Config = ReturnType<typeof loadConfig> & { gone?: AbortSignal }
 
 /** An override of where the wallet talks to: https, or plain http to this machine only. Anything else is an error, never ignored. */
 function endpoint(name: string, raw: string | undefined): string | null {
@@ -68,7 +69,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
     rpcUrl: endpoint('P2FLUX_RPC_URL', env.P2FLUX_RPC_URL) ?? undefined,
     apiUrl: endpoint('P2FLUX_API_URL', env.P2FLUX_API_URL) ?? network.api,
     /** Addresses of APIs the owner trusts: called without asking each time (call_paid_api), within the limits. */
-    trustedApis: (env.P2FLUX_TRUSTED_APIS ?? '').split(/[\s,]+(?=https?:)|\s+/).filter(Boolean).map((raw) => {
+    trustedApis: (env.P2FLUX_TRUSTED_APIS ?? '').split(/[\s,]+(?=https?:)|\s+/).map((a) => a.replace(/,+$/, '')).filter(Boolean).map((raw) => {
       endpoint('P2FLUX_TRUSTED_APIS', raw)
       const url = new URL(raw)
       // Plain http is this computer (see endpoint): test money only, and only because the owner wrote it here.

@@ -25,13 +25,13 @@ const limits = (config) => `Limits: ${fromUnits(config.perPayment)} USDC per pay
 const funding = (config, address) => config.network.caip === 'eip155:8453'
     ? `To add money: send USDC on the Base network to ${address} (in the Coinbase app: Send, choose USDC, choose the Base network, paste the address). Send a small amount - this wallet is for small payments, like cash in a pocket. Or use add_budget: a link the user signs once, from their own wallet, once or every month.`
     : `This is TEST mode (${config.network.label}): no real money. Get free test USDC at https://faucet.circle.com - choose "Base Sepolia" and paste ${address}.`;
-/** `callFetch`: what calls to APIs go through (the server's own checks where the address leads). */
 /** A number this program cannot hold as it was written (1e400, 9007199254740993, 1.00000000000000001) is no number here.
  *  Node 20 does not say how it was written: there only what is too large is seen. */
 const asWritten = ((_key, v, context) => {
     const digits = typeof v === 'number' && context?.source ? context.source.replace(/e.*$/i, '').replace(/\D/g, '').replace(/^0+|0+$/g, '') : '';
     return digits.length > 15 || (v === 0 && digits) ? NaN : v;
 });
+/** `callFetch`: what calls to APIs go through (the server's own checks where the address leads). */
 export function tools(config, f = fetch, ask, approve, callFetch = f) {
     /** What the assistant is told: what was paid first, then the site's text, fenced off as a stranger's. */
     const told = (r, url, call = false) => {

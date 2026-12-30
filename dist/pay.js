@@ -359,7 +359,7 @@ export async function readPaid(config, input, maxPrice, f = fetch, now = Date.no
                 call?.guard.answered();
             throw call && err.message !== NOT_THE_PAGE ? new Error(`${plainText(err.message, 200)}. ${CALL_UNCLEAR}`) : err;
         });
-        call?.guard.answered();
+        call?.guard.answered(true);
         return free;
     }
     await first.body?.cancel();
@@ -415,7 +415,12 @@ export async function readPaid(config, input, maxPrice, f = fetch, now = Date.no
     /* Every signature passes `allow` first, which throws unless it is one this payment may have, and which
      * writes a transfer down before it exists: what is signed is known here even if the process dies next. */
     const paying = (scheme, amount, payTo, allow, onDeposit, minDeposit = 0n) => {
-        const signer = toClientEvmSigner({ address: wallet.address, signTypedData: async (m) => (allow(m), wallet.signTypedData(m)) }, chainClient(config));
+        const signer = toClientEvmSigner({ address: wallet.address, signTypedData: async (m) => {
+                if (config.gone?.aborted)
+                    throw new Error('the app stopped waiting for this call. Nothing was paid.');
+                allow(m);
+                return wallet.signTypedData(m);
+            } }, chainClient(config));
         // The library's own cap (1 USDC by default) set to exactly the price checked above: no more, and
         // nothing less that would stop a payment the budget or the person allowed.
         const client = new x402Client().setSpendControls({ maxAmountPerPayment: false, allowedAssets: [{ network: config.network.caip, asset: config.network.usdc, maxAmountPerPayment: amount.toString() }] });
@@ -592,7 +597,7 @@ export async function readPaid(config, input, maxPrice, f = fetch, now = Date.no
     const signedAuth = auth;
     record(() => settle([{ at: now(), url: page, units: price.toString(), kind: sure ? 'exact' : 'unconfirmed', auth: signedAuth, ...(transaction ? { transaction } : {}), ...(s.delivered ? { delivered: true } : {}) }]));
     if (s.delivered)
-        call?.guard.answered();
+        call?.guard.answered(true);
     if (!s.delivered) {
         if (!sure)
             throw notConfirmed(s, price, auth);
@@ -615,14 +620,15 @@ export async function callPaid(config, input, body, maxPrice, f, now = Date.now,
     const how = await authorize(config, url, body, maxPrice, approve);
     const mark = begin(config, addressOf(url), how, now);
     let clear = false;
-    const guard = { sending: () => { clear = false; mark.sending(); }, answered: () => { clear = true; } };
+    let done = false;
+    const guard = { sending: () => { clear = false; mark.sending(); }, answered: (d = false) => { clear = true; done = d; } };
     try {
         return await readPaid(config, input, maxPrice, f, now, ask, { body, guard });
     }
     finally {
         // A mark that cannot be changed now stays: the next call is then asked about, which is the safe side.
         try {
-            clear ? mark.answered() : mark.unclear();
+            clear ? mark.answered(done) : mark.unclear();
         }
         catch { /* stays */ }
     }

@@ -83,7 +83,7 @@ export function begin(config, address, how, now = Date.now) {
         writeDurably(config, 'calls.json', mark ? { ...others, [address]: mark } : others);
         return true;
     });
-    // A trusted call answers for itself only: what an untrusted one before it left open stays open.
+    // What an untrusted call left open stays open, unless the person approved this one in its place and it was done.
     let before = null;
     const mine = (state) => ({ id, at: now(), state, ...(how.trusted && !before ? { trusted: true } : {}) });
     withLock(config, () => {
@@ -97,7 +97,7 @@ export function begin(config, address, how, now = Date.now) {
             throw new Error('a call to this address a moment ago got no clear answer and may have been carried out. This one was not sent. Tell the user; do not call again unless they ask for it.');
         if (last && !how.trusted && last.id !== how.over)
             throw new Error(`a call to this address on ${when(last.at)} got no clear answer and may have been carried out. This one was not sent; tell the user.`);
-        if (last && how.trusted && !last.trusted)
+        if (last && !last.trusted)
             before = last;
         writeDurably(config, 'calls.json', { ...all, [address]: mine('sending') });
     });
@@ -106,7 +106,7 @@ export function begin(config, address, how, now = Date.now) {
             if (!put(mine('sending')))
                 throw new Error('this call waited too long and another one was made to this address meanwhile. This one was not paid.');
         },
-        answered: () => void put(before),
+        answered: (done = false) => void put(done && !how.trusted ? null : before),
         unclear: () => void put(mine('unclear')),
     };
 }

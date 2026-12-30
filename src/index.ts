@@ -63,7 +63,7 @@ const calls = callFetch(config.network.chain.testnet === true)
 for (const [name, tool] of Object.entries(tools(config, fetch, undefined, undefined, calls))) {
   server.registerTool(name, { description: tool.description, inputSchema: tool.input }, (async (args: Record<string, unknown>, { signal }: { signal: AbortSignal }) => {
     try {
-      const run = tools(config, fetch, askFor(signal), approveFor(signal), calls)[name as keyof ReturnType<typeof tools>].run
+      const run = tools({ ...config, gone: signal }, fetch, askFor(signal), approveFor(signal), calls)[name as keyof ReturnType<typeof tools>].run
       return { content: [{ type: 'text' as const, text: await (run as (a: never) => Promise<string>)(args as never) }] }
     } catch (err) {
       // The reason, in words - never a stack, never the key.

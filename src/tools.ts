@@ -35,7 +35,6 @@ const funding = (config: Config, address: string) =>
     ? `To add money: send USDC on the Base network to ${address} (in the Coinbase app: Send, choose USDC, choose the Base network, paste the address). Send a small amount - this wallet is for small payments, like cash in a pocket. Or use add_budget: a link the user signs once, from their own wallet, once or every month.`
     : `This is TEST mode (${config.network.label}): no real money. Get free test USDC at https://faucet.circle.com - choose "Base Sepolia" and paste ${address}.`
 
-/** `callFetch`: what calls to APIs go through (the server's own checks where the address leads). */
 /** A number this program cannot hold as it was written (1e400, 9007199254740993, 1.00000000000000001) is no number here.
  *  Node 20 does not say how it was written: there only what is too large is seen. */
 const asWritten = ((_key: string, v: unknown, context?: { source?: string }) => {
@@ -43,6 +42,7 @@ const asWritten = ((_key: string, v: unknown, context?: { source?: string }) => 
   return digits.length > 15 || (v === 0 && digits) ? NaN : v
 }) as (key: string, v: unknown) => unknown
 
+/** `callFetch`: what calls to APIs go through (the server's own checks where the address leads). */
 export function tools(config: Config, f: Fetch = fetch, ask?: Ask, approve?: Approve, callFetch: Fetch = f) {
   /** What the assistant is told: what was paid first, then the site's text, fenced off as a stranger's. */
   const told = (r: Read, url: string, call = false) => {
