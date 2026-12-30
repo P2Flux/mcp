@@ -64,7 +64,7 @@ export function loadConfig(env = process.env) {
         rpcUrl: endpoint('P2FLUX_RPC_URL', env.P2FLUX_RPC_URL) ?? undefined,
         apiUrl: endpoint('P2FLUX_API_URL', env.P2FLUX_API_URL) ?? network.api,
         /** Addresses of APIs the owner trusts: called without asking each time (call_paid_api), within the limits. */
-        trustedApis: (env.P2FLUX_TRUSTED_APIS ?? '').split(/[\s,]+/).filter(Boolean).map((raw) => {
+        trustedApis: (env.P2FLUX_TRUSTED_APIS ?? '').split(/[\s,]+(?=https?:)|\s+/).filter(Boolean).map((raw) => {
             endpoint('P2FLUX_TRUSTED_APIS', raw);
             const url = new URL(raw);
             // Plain http is this computer (see endpoint): test money only, and only because the owner wrote it here.

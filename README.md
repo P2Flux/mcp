@@ -137,7 +137,7 @@ Each payment is approved by you in your own browser wallet. The server never hol
 3. The page is paid and fetched at once; the assistant reads it.
 
 Only sites paid through P2Flux can be paid, only in USDC on Base, and never more than
-`P2FLUX_REMOTE_MAX_PRICE` (default 20 USDC). Above `P2FLUX_REMOTE_CONFIRM_ABOVE` (default 5 USDC) -
+`P2FLUX_REMOTE_MAX_PRICE` (default 1000 USDC). Above `P2FLUX_REMOTE_CONFIRM_ABOVE` (default 5 USDC) -
 a subscription, say - the person is asked twice: the assistant must first ask them and pass their
 budget as `max_price`, and the approval page shows the amount and what the site says it sells, with
 a box to tick before the wallet opens. `P2FLUX_REMOTE_SECRET` (32+ characters) seals access tokens to

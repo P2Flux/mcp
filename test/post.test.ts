@@ -11,7 +11,7 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import { loadConfig, type Config } from '../src/config.js'
 import { entries, resolve, spentToday } from '../src/ledger.js'
-import { exactJson, type Approve } from '../src/calls.js'
+import { begin, exactJson, type Approve } from '../src/calls.js'
 import { callPaid, openPaymentNote, purchaseKey, type Ask } from '../src/pay.js'
 import { callFetch } from '../src/remote/net.js'
 import { tools } from '../src/tools.js'
@@ -282,7 +282,7 @@ test('B2: a process killed during the first request - afterwards only the person
   assert.equal(seen.length, 0)
   const yes = person('once')
   await at(c, f, DAYS, yes.approve)
-  assert.match(yes.asked[0]!, /CAREFUL: a call to this site on .* got no clear answer\. It may have been carried out/)
+  assert.match(yes.asked[0]!, /CAREFUL: a call to https:\/\/\S+ on .* got no clear answer\. It may have been carried out/)
   assert.equal(posts, 1)
 })
 
@@ -389,8 +389,9 @@ test('B2: a call that waited too long does not pay over the one approved meanwhi
     await assert.rejects(callPaid(c, NEW, BODY, 20_000n, api(good, [offer()], () => new Response('', { status: 500 })).f, () => later, undefined, person('once').approve))
     return true
   }, person('once').approve)
-  await assert.rejects(slow, /waited too long/)
+  await assert.rejects(slow, (e: Error) => /waited too long/.test(e.message) && !/SIGNED AND SENT/.test(e.message))
   assert.equal(signed(), 0)
+  assert.ok(!entries(c).some((e) => e.usd === '0.6' || String(e.units) === '600000'), 'nothing booked')
   assert.equal(mark(c), 'unclear')
 })
 
@@ -401,11 +402,31 @@ test('B2: a clock that ran ahead does not lock the address for good', async () =
   assert.equal((await at(c, api().f, Date.now(), person('once').approve)).paid, '0.02')
 })
 
+test('B2: a trusted call does not wipe out what an untrusted one to the same address left open', async () => {
+  const c = cfg()
+  const lost = api(good, [offer()], () => new Response('', { status: 500 }))
+  await assert.rejects(callPaid(c, `${NEW}?action=transfer`, BODY, 20_000n, lost.f, Date.now, undefined, person('once').approve))
+  const trusted = cfg({ P2FLUX_TRUSTED_APIS: `${NEW}?action=quote,https://b.example/x?f=a,b`, P2FLUX_MCP_DIR: c.dir })
+  assert.deepEqual(trusted.trustedApis, [`${NEW}?action=quote`, 'https://b.example/x?f=a,b'])
+  const later = Date.now() + 5 * 60_000
+  await callPaid({ ...trusted, dir: c.dir }, `${NEW}?action=quote`, BODY, 20_000n, api().f, () => later)
+  const p = person(false)
+  await assert.rejects(callPaid(c, `${NEW}?action=transfer`, BODY, 20_000n, api().f, () => later, undefined, p.approve))
+  assert.match(p.asked[0]!, /CAREFUL/)
+})
+
+test('B2: a clock set back a little does not let two calls run at once', () => {
+  const c = cfg()
+  const t = Date.now()
+  begin(c, NEW, { trusted: true }, () => t)
+  assert.throws(() => begin(c, NEW, { trusted: true }, () => t - 5), /is being made/)
+})
+
 test('B3: a number that cannot be shown exactly is left out with its example', async () => {
-  const dir = (async () => new Response('{"sites":[{"site":"https://a.example","name":"A","description":"","price":"1","samples":[{"title":"t","url":"https://a.example/x","price":"1","method":"POST","example":{"id":9007199254740993},"input_schema":{"maximum":1e400}}]}]}')) as typeof fetch
+  const dir = (async () => new Response('{"sites":[{"site":"https://a.example","name":"A","description":"","price":"1","samples":[{"title":"t","url":"https://a.example/x","price":"1","method":"POST","example":{"id":1.00000000000000001},"input_schema":{"maximum":1e400}}]}]}')) as typeof fetch
   const said = await tools(cfg(), dir).find_paid_content.run({ query: '' })
-  assert.equal(said.match(/left out: a number too large/g)?.length, 2)
-  assert.doesNotMatch(said, /900719|null/)
+  assert.equal(said.match(/left out: a number that cannot/g)?.length, 2)
+  assert.doesNotMatch(said, /"id"|null/)
 })
 
 test('B2: a changed query or fragment is the same address', async () => {

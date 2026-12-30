@@ -36,6 +36,13 @@ const funding = (config: Config, address: string) =>
     : `This is TEST mode (${config.network.label}): no real money. Get free test USDC at https://faucet.circle.com - choose "Base Sepolia" and paste ${address}.`
 
 /** `callFetch`: what calls to APIs go through (the server's own checks where the address leads). */
+/** A number this program cannot hold as it was written (1e400, 9007199254740993, 1.00000000000000001) is no number here.
+ *  Node 20 does not say how it was written: there only what is too large is seen. */
+const asWritten = ((_key: string, v: unknown, context?: { source?: string }) => {
+  const digits = typeof v === 'number' && context?.source ? context.source.replace(/e.*$/i, '').replace(/\D/g, '').replace(/^0+|0+$/g, '') : ''
+  return digits.length > 15 || (v === 0 && digits) ? NaN : v
+}) as (key: string, v: unknown) => unknown
+
 export function tools(config: Config, f: Fetch = fetch, ask?: Ask, approve?: Approve, callFetch: Fetch = f) {
   /** What the assistant is told: what was paid first, then the site's text, fenced off as a stranger's. */
   const told = (r: Read, url: string, call = false) => {
@@ -87,17 +94,16 @@ export function tools(config: Config, f: Fetch = fetch, ask?: Ask, approve?: App
       run: async ({ query }: { query: string }) => {
         const res = await f(`${config.apiUrl}/x402/directory?q=${encodeURIComponent(query)}&limit=20`)
         if (!res.ok) throw new Error(`the directory answered HTTP ${res.status}`)
-        const { sites } = (await res.json()) as { sites: { site: string; name: string; description: string; price: string; samples: { title: string; url: string; price: string; summary?: unknown; method?: unknown; body_type?: unknown; input_schema?: unknown; example?: unknown }[] }[] }
+        const { sites } = JSON.parse(await res.text(), asWritten) as { sites: { site: string; name: string; description: string; price: string; samples: { title: string; url: string; price: string; summary?: unknown; method?: unknown; body_type?: unknown; input_schema?: unknown; example?: unknown }[] }[] }
         if (!sites.length) return `No sites found for "${query}".`
         const clip = plainText
         const callable = (p: { method?: unknown; body_type?: unknown }) => p.method === 'POST' && (p.body_type === undefined || p.body_type === 'json')
         let room = 20_000 // for all examples and schemas of one answer
         // Whole and exact, or not at all: half an example, or one with a changed value, would be sent as if it were right.
         const json = (v: unknown) => {
-          // A number this program cannot hold is already another one (1e400 is null, 9007199254740993 ends in 2).
           let exact = true
           const out = exactJson(JSON.stringify(v, (_k, x: unknown) => ((typeof x === 'number' && (!Number.isFinite(x) || (Number.isInteger(x) && !Number.isSafeInteger(x)))) && (exact = false), x)))
-          if (!exact) return '(left out: a number too large to show exactly)'
+          if (!exact) return '(left out: a number that cannot be shown exactly)'
           if (out.length > 4_000) return '(left out: too long)'
           if (out.length > room) return '(left out, this list is long: search for the site by its name)'
           room -= out.length

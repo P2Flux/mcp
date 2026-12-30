@@ -469,7 +469,6 @@ export async function readPaid(config: Config, input: string, maxPrice: bigint |
       const known = price402
       price402 = undefined
       if (known) return known
-      call?.guard.sending() // the second request, with the payment
       return out(i, init)
     }
     return wrapFetchWithPayment(withoutExtensions(once), client)
@@ -587,6 +586,7 @@ export async function readPaid(config: Config, input: string, maxPrice: bigint |
   const s = await send(paying('exact', price, exact.payTo, (m) => {
     if (auth) throw new Error('this page was already signed for')
     const a = authorizationIn(config, m, 'TransferWithAuthorization', price, exact.payTo)
+    call?.guard.sending() // before the signature is written down as sent: when this call may not go on, nothing was paid
     settle.signed({ auth: a })
     auth = a
   }))

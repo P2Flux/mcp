@@ -49,13 +49,13 @@ export async function authorize(config, url, body, maxPrice, approve) {
         throw new Error(`the data is too long to show to the user for approval (${data.length} characters, at most ${MAX_SHOWN}). Nothing was sent. ${settings}`);
     const open = marks(config);
     // Another way to write the address can lead to the same API: said for the whole site.
-    const earlier = open[address] ?? Object.entries(open).find(([a]) => new URL(a).host === new URL(address).host)?.[1];
+    const [at, earlier] = open[address] ? [address, open[address]] : Object.entries(open).find(([a]) => URL.canParse(a) && new URL(a).host === new URL(address).host) ?? [];
     const answer = approve
         ? await approve([
             `Send this request to ${url.host}?`,
             `POST ${url.href}`,
             `It may pay at most ${fromUnits(maxPrice)} USDC.`,
-            ...(earlier ? [`CAREFUL: a call to this site on ${when(earlier.at)} got no clear answer. It may have been carried out; sending again may do it twice.`] : []),
+            ...(earlier ? [`CAREFUL: a call to ${at} on ${when(earlier.at)} got no clear answer. It may have been carried out; sending again may do it twice.`] : []),
             `The data that is sent: ${data}`,
         ].join('\n'))
         : null;
@@ -83,26 +83,31 @@ export function begin(config, address, how, now = Date.now) {
         writeDurably(config, 'calls.json', mark ? { ...others, [address]: mark } : others);
         return true;
     });
+    // A trusted call answers for itself only: what an untrusted one before it left open stays open.
+    let before = null;
+    const mine = (state) => ({ id, at: now(), state, ...(how.trusted && !before ? { trusted: true } : {}) });
     withLock(config, () => {
         const all = marks(config);
         const last = all[address];
         const age = last ? now() - last.at : 0;
-        const fresh = age >= 0 && age < IN_FLIGHT_MS;
+        const fresh = Math.abs(age) < IN_FLIGHT_MS;
         if (last && fresh && last.state === 'sending')
             throw new Error('another call to this address is being made. This one was not sent. Wait until that one has finished.');
         if (last && fresh && how.trusted)
             throw new Error('a call to this address a moment ago got no clear answer and may have been carried out. This one was not sent. Tell the user; do not call again unless they ask for it.');
         if (last && !how.trusted && last.id !== how.over)
             throw new Error(`a call to this address on ${when(last.at)} got no clear answer and may have been carried out. This one was not sent; tell the user.`);
-        writeDurably(config, 'calls.json', { ...all, [address]: { id, at: now(), state: 'sending' } });
+        if (last && how.trusted && !last.trusted)
+            before = last;
+        writeDurably(config, 'calls.json', { ...all, [address]: mine('sending') });
     });
     return {
         sending: () => {
-            if (!put({ id, at: now(), state: 'sending' }))
+            if (!put(mine('sending')))
                 throw new Error('this call waited too long and another one was made to this address meanwhile. This one was not paid.');
         },
-        answered: () => void put(null),
-        unclear: () => void put({ id, at: now(), state: 'unclear' }),
+        answered: () => void put(before),
+        unclear: () => void put(mine('unclear')),
     };
 }
 const when = (at) => `${new Date(at).toISOString().slice(0, 16).replace('T', ' ')} UTC`;

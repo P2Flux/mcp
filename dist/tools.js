@@ -26,6 +26,12 @@ const funding = (config, address) => config.network.caip === 'eip155:8453'
     ? `To add money: send USDC on the Base network to ${address} (in the Coinbase app: Send, choose USDC, choose the Base network, paste the address). Send a small amount - this wallet is for small payments, like cash in a pocket. Or use add_budget: a link the user signs once, from their own wallet, once or every month.`
     : `This is TEST mode (${config.network.label}): no real money. Get free test USDC at https://faucet.circle.com - choose "Base Sepolia" and paste ${address}.`;
 /** `callFetch`: what calls to APIs go through (the server's own checks where the address leads). */
+/** A number this program cannot hold as it was written (1e400, 9007199254740993, 1.00000000000000001) is no number here.
+ *  Node 20 does not say how it was written: there only what is too large is seen. */
+const asWritten = ((_key, v, context) => {
+    const digits = typeof v === 'number' && context?.source ? context.source.replace(/e.*$/i, '').replace(/\D/g, '').replace(/^0+|0+$/g, '') : '';
+    return digits.length > 15 || (v === 0 && digits) ? NaN : v;
+});
 export function tools(config, f = fetch, ask, approve, callFetch = f) {
     /** What the assistant is told: what was paid first, then the site's text, fenced off as a stranger's. */
     const told = (r, url, call = false) => {
@@ -77,7 +83,7 @@ export function tools(config, f = fetch, ask, approve, callFetch = f) {
                 const res = await f(`${config.apiUrl}/x402/directory?q=${encodeURIComponent(query)}&limit=20`);
                 if (!res.ok)
                     throw new Error(`the directory answered HTTP ${res.status}`);
-                const { sites } = (await res.json());
+                const { sites } = JSON.parse(await res.text(), asWritten);
                 if (!sites.length)
                     return `No sites found for "${query}".`;
                 const clip = plainText;
@@ -85,11 +91,10 @@ export function tools(config, f = fetch, ask, approve, callFetch = f) {
                 let room = 20_000; // for all examples and schemas of one answer
                 // Whole and exact, or not at all: half an example, or one with a changed value, would be sent as if it were right.
                 const json = (v) => {
-                    // A number this program cannot hold is already another one (1e400 is null, 9007199254740993 ends in 2).
                     let exact = true;
                     const out = exactJson(JSON.stringify(v, (_k, x) => ((typeof x === 'number' && (!Number.isFinite(x) || (Number.isInteger(x) && !Number.isSafeInteger(x)))) && (exact = false), x)));
                     if (!exact)
-                        return '(left out: a number too large to show exactly)';
+                        return '(left out: a number that cannot be shown exactly)';
                     if (out.length > 4_000)
                         return '(left out: too long)';
                     if (out.length > room)
