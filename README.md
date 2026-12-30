@@ -34,7 +34,7 @@ claude mcp add p2flux -e P2FLUX_NETWORK=live -- npx -y @p2flux/mcp
 | `P2FLUX_MAX_PER_DAY` | `5` | most in 24 hours |
 | `P2FLUX_MAX_PREPAID` | `1` | most to put aside at one site; `0` = pay every page on its own |
 | `P2FLUX_TRUSTED_APIS` | none | addresses of APIs that are called without asking you each time (see Paid APIs) |
-| `P2FLUX_MAX_CONFIRMED` | `1000` | most for one payment you confirm in a dialog (see below) |
+| `P2FLUX_MAX_CONFIRMED` | `20` | most for one payment you confirm in a dialog (see below) |
 | `P2FLUX_MCP_DIR` | `~/.p2flux-mcp` | where the wallet, the spending log and access tokens are kept |
 | `P2FLUX_API_URL` | P2Flux API of the network | another P2Flux API (https, or http://localhost) |
 | `P2FLUX_RPC_URL` | public Base RPC | your own Base RPC (https, or http://localhost) |
@@ -69,7 +69,7 @@ Smithery and on Glama.
 - Your limits are a budget: inside it (default 0.50 USDC per payment, 5 USDC a day) payments go
   through on their own. Above it, your app asks YOU in a dialog - the assistant cannot answer it -
   with the amount, the site and what the site says it sells; nothing is paid unless you confirm, and
-  never more than `P2FLUX_MAX_CONFIRMED` (default 1000 USDC). Apps that cannot show such a dialog
+  never more than `P2FLUX_MAX_CONFIRMED` (default 20 USDC). Apps that cannot show such a dialog
   refuse the payment instead.
 - Some sites sell a period instead of one page - for example a tipster's subscription for 30 days,
   at the price people pay for it. The site answers with an access token, which is kept on
@@ -90,12 +90,12 @@ itself, so the data reaches the site before anything is paid. Therefore:
 
 - **You are asked first.** Before data goes to a new address, your app shows the address, the exact data and the most
   the call may pay. Approve once, or tick *Do not ask again for this address*.
-- **Trust only APIs that just answer questions.** A trusted address (exactly that one, not the whole site) is called
+- **Trust only APIs that just answer questions.** A trusted address (exactly that one, with its `?query`) is called
   without asking, within your limits. You can also list addresses in `P2FLUX_TRUSTED_APIS`, separated by spaces. An app
-  that cannot ask you calls only listed addresses. Sites, the directory and the assistant cannot add any. To take one
-  back, remove it from the setting and from `trusted-apis.json` in `P2FLUX_MCP_DIR`.
+  that cannot ask you calls only addresses you trusted before. Sites, the directory and the assistant cannot add any. To take one
+  back, remove it from the setting and from `trusted-apis.json` in `P2FLUX_MCP_DIR` (`trusted-apis.test.json` for test money).
 - **A call is not repeated by itself.** It is written down in `calls.json` before it leaves (the address and the time,
-  never the data). After a call without a clear answer, a trusted address opens again after two minutes; any other only
+  never the data). After a call without a clear answer, a trusted address opens again after two minutes (the assistant is told to ask you first); any other only
   when you approve the next call, with a warning that the last one may have been carried out. After a payment that
   brought no answer, nothing more is paid to that address for at least 24 hours, unless the chain shows that it was
   never collected.
@@ -137,7 +137,7 @@ Each payment is approved by you in your own browser wallet. The server never hol
 3. The page is paid and fetched at once; the assistant reads it.
 
 Only sites paid through P2Flux can be paid, only in USDC on Base, and never more than
-`P2FLUX_REMOTE_MAX_PRICE` (default 1000 USDC). Above `P2FLUX_REMOTE_CONFIRM_ABOVE` (default 5 USDC) -
+`P2FLUX_REMOTE_MAX_PRICE` (default 20 USDC). Above `P2FLUX_REMOTE_CONFIRM_ABOVE` (default 5 USDC) -
 a subscription, say - the person is asked twice: the assistant must first ask them and pass their
 budget as `max_price`, and the approval page shows the amount and what the site says it sells, with
 a box to tick before the wallet opens. `P2FLUX_REMOTE_SECRET` (32+ characters) seals access tokens to

@@ -1,15 +1,8 @@
-import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
-import { fromUnits } from './config.js';
-import { withLock } from './ledger.js';
-/**
- * Calls to APIs (POST): who may be sent data, and what became of the last call. Apart from the spending log on purpose:
- * that one knows about money, this one about requests - a call can have been carried out without a cent being paid.
- * Nothing here can promise that a site does something exactly once; it only never repeats a call without being told to.
- */
-/** What a call is known by: the address without its query, so a changed query is not a new address. Never the body. */
-export const addressOf = (url) => url.origin + url.pathname;
+import { addressOf, fromUnits, trustOf } from './config.js';
+import { withLock, writeDurably } from './ledger.js';
 /** A call takes at most half a minute each way; after this one that is still marked belongs to a process that died. */
 const IN_FLIGHT_MS = 120_000;
 /** The person has to see all of it, so what is longer than a dialog can show is only sent to an address already trusted. */
@@ -29,40 +22,40 @@ function read(config, name, ok, empty) {
         throw new Error(`${name} is damaged; no call is made until it is fixed or removed`);
     return value;
 }
-/** Only under the lock. Written in full, then put in place: a process that dies here leaves the old file. */
-function write(config, name, value) {
-    const tmp = join(config.dir, `${name}.${process.pid}.tmp`);
-    writeFileSync(tmp, JSON.stringify(value), { mode: 0o600, flush: true });
-    renameSync(tmp, join(config.dir, name));
-}
 const marks = (config) => read(config, 'calls.json', (v) => !!v && typeof v === 'object' && !Array.isArray(v), {});
-const trustedHere = (config) => read(config, 'trusted-apis.json', Array.isArray, []);
+// Trust given with test money is not trust with real money.
+const trustFile = (config) => (config.network.chain.testnet ? 'trusted-apis.test.json' : 'trusted-apis.json');
+const trustedHere = (config) => read(config, trustFile(config), Array.isArray, []);
 /** Trusted by the owner: in the settings, or in the dialog. Nothing a site, the directory or the assistant says adds one. */
-export const isTrusted = (config, address) => config.trustedApis.includes(address) || trustedHere(config).includes(address);
+export const isTrusted = (config, url) => [...config.trustedApis, ...trustedHere(config)].includes(trustOf(url));
+/** What a reader would not see, or see in another place than it stands. */
+export const UNSEEN = '\\u0000-\\u001f\\u007f-\\u009f\\p{Default_Ignorable_Code_Point}\\p{Cf}\\p{Cs}\\p{Zl}\\p{Zp}\\u2800';
 /** JSON as it is, safe to show: what is invisible or could close a fence is written as \uXXXX, which is the same JSON. */
 export const exactJson = (json) => json
     // Outside a string these are only layout, and inside one JSON does not allow them.
     .replace(/[\n\r\t]/g, ' ')
-    .replace(/[\u0000-\u001f\u007f-\u009f\u00ad\u200b-\u200f\u2028-\u202e\u2060-\u2064\u2066-\u2069\ufeff\u{e0000}-\u{e007f}<>]/gu, (c) => Array.from({ length: c.length }, (_, i) => `\\u${c.charCodeAt(i).toString(16).padStart(4, '0')}`).join(''));
+    .replace(new RegExp(`[${UNSEEN}<>]`, 'gu'), (c) => Array.from({ length: c.length }, (_, i) => `\\u${c.charCodeAt(i).toString(16).padStart(4, '0')}`).join(''));
 /** May this be sent? Asked before anything leaves this computer. */
-export async function authorize(config, url, body, maxPrice, approve, now = Date.now()) {
+export async function authorize(config, url, body, maxPrice, approve) {
     const address = addressOf(url);
-    if (isTrusted(config, address))
+    if (isTrusted(config, url))
         return { trusted: true };
     if (url.protocol === 'http:' || /^(localhost|127\.0\.0\.1)$/.test(url.hostname)) {
         throw new Error('a program on this computer is only called when the owner has listed its address in P2FLUX_TRUSTED_APIS. Nothing was sent.');
     }
     const data = exactJson(body);
-    const settings = `The owner can allow the address in the settings (P2FLUX_TRUSTED_APIS): ${address}`;
+    const settings = `The owner can allow the address in the settings (P2FLUX_TRUSTED_APIS): ${trustOf(url)}`;
     if (data.length > MAX_SHOWN)
         throw new Error(`the data is too long to show to the user for approval (${data.length} characters, at most ${MAX_SHOWN}). Nothing was sent. ${settings}`);
-    const earlier = marks(config)[address];
+    const open = marks(config);
+    // Another way to write the address can lead to the same API: said for the whole site.
+    const earlier = open[address] ?? Object.entries(open).find(([a]) => new URL(a).host === new URL(address).host)?.[1];
     const answer = approve
         ? await approve([
             `Send this request to ${url.host}?`,
             `POST ${url.href}`,
             `It may pay at most ${fromUnits(maxPrice)} USDC.`,
-            ...(earlier ? [`CAREFUL: a call to this address on ${when(earlier.at)} got no clear answer. It may have been carried out; sending again may do it twice.`] : []),
+            ...(earlier ? [`CAREFUL: a call to this site on ${when(earlier.at)} got no clear answer. It may have been carried out; sending again may do it twice.`] : []),
             `The data that is sent: ${data}`,
         ].join('\n'))
         : null;
@@ -71,8 +64,8 @@ export async function authorize(config, url, body, maxPrice, approve, now = Date
     if (!answer)
         throw new Error('the user did not approve the call. Nothing was sent.');
     if (answer === 'always')
-        withLock(config, () => write(config, 'trusted-apis.json', [...new Set([...trustedHere(config), address])]));
-    return { trusted: false, ...(earlier && now - earlier.at >= 0 ? { over: earlier.id } : {}) };
+        withLock(config, () => writeDurably(config, trustFile(config), [...new Set([...trustedHere(config), trustOf(url)])]));
+    return { trusted: false, ...(earlier ? { over: earlier.id } : {}) };
 }
 /**
  * Written down before the first byte leaves, across processes and restarts. One call at a time to an address. After one
@@ -82,26 +75,34 @@ export async function authorize(config, url, body, maxPrice, approve, now = Date
  */
 export function begin(config, address, how, now = Date.now) {
     const id = randomUUID();
+    // Only over its own mark: when another call was approved meanwhile, that one's outcome is what has to stay.
     const put = (mark) => withLock(config, () => {
         const { [address]: current, ...others } = marks(config);
-        if (current && current.id !== id && !mark)
-            return;
-        write(config, 'calls.json', mark ? { ...others, [address]: mark } : others);
+        if (current?.id !== id)
+            return false;
+        writeDurably(config, 'calls.json', mark ? { ...others, [address]: mark } : others);
+        return true;
     });
     withLock(config, () => {
         const all = marks(config);
         const last = all[address];
-        const fresh = !!last && now() - last.at < IN_FLIGHT_MS;
-        if (last && fresh && (last.state === 'sending' || how.trusted))
-            throw new Error('another call to this address is being made, or was a moment ago without a clear answer. This one was not sent; try again in two minutes.');
+        const age = last ? now() - last.at : 0;
+        const fresh = age >= 0 && age < IN_FLIGHT_MS;
+        if (last && fresh && last.state === 'sending')
+            throw new Error('another call to this address is being made. This one was not sent. Wait until that one has finished.');
+        if (last && fresh && how.trusted)
+            throw new Error('a call to this address a moment ago got no clear answer and may have been carried out. This one was not sent. Tell the user; do not call again unless they ask for it.');
         if (last && !how.trusted && last.id !== how.over)
             throw new Error(`a call to this address on ${when(last.at)} got no clear answer and may have been carried out. This one was not sent; tell the user.`);
-        write(config, 'calls.json', { ...all, [address]: { id, at: now(), state: 'sending' } });
+        writeDurably(config, 'calls.json', { ...all, [address]: { id, at: now(), state: 'sending' } });
     });
     return {
-        sending: () => put({ id, at: now(), state: 'sending' }),
-        answered: () => put(null),
-        unclear: () => put({ id, at: now(), state: 'unclear' }),
+        sending: () => {
+            if (!put({ id, at: now(), state: 'sending' }))
+                throw new Error('this call waited too long and another one was made to this address meanwhile. This one was not paid.');
+        },
+        answered: () => void put(null),
+        unclear: () => void put({ id, at: now(), state: 'unclear' }),
     };
 }
 const when = (at) => `${new Date(at).toISOString().slice(0, 16).replace('T', ' ')} UTC`;

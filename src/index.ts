@@ -46,7 +46,7 @@ const approve: Approve = async (message) => {
       },
       required: ['send'],
     },
-  })
+  }, { timeout: 10 * 60_000 }).catch((err: Error) => { throw new Error(`the user did not answer the question. Nothing was sent. (${err.message})`) })
   const said = r.content as { send?: unknown; trust?: unknown } | undefined
   return r.action === 'accept' && said?.send === true ? (said.trust === true ? 'always' : 'once') : false
 }

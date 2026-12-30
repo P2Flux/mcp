@@ -42,7 +42,7 @@ const approve = async (message) => {
             },
             required: ['send'],
         },
-    });
+    }, { timeout: 10 * 60_000 }).catch((err) => { throw new Error(`the user did not answer the question. Nothing was sent. (${err.message})`); });
     const said = r.content;
     return r.action === 'accept' && said?.send === true ? (said.trust === true ? 'always' : 'once') : false;
 };

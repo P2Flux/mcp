@@ -81,20 +81,24 @@ export function withLock<T>(config: Config, fn: () => T): T {
 
 function save(config: Config, list: Entry[]) {
   mkdirSync(config.dir, { recursive: true, mode: 0o700 })
-  const tmp = `${path(config)}.${process.pid}.${Date.now()}.tmp`
   // Pruned by age (a week behind the newest entry), never by count: a flood of tiny entries must not
   // push the big ones out of the day's window.
   const newest = list.reduce((m, e) => Math.max(m, e.at), 0)
   const cutoff = newest - 7 * DAY_MS
-  // On the disk, name and all, before a signature leaves: a power cut must not forget it either.
+  writeDurably(config, 'spending.json', list.filter((e) => e.at >= cutoff).slice(-50_000))
+}
+
+/** On the disk, name and all, before a signature or a call leaves: a power cut must not forget it either. Only under the lock. */
+export function writeDurably(config: Config, name: string, value: unknown) {
+  const tmp = join(config.dir, `${name}.${process.pid}.${Date.now()}.tmp`)
   const fd = openSync(tmp, 'w', 0o600)
   try {
-    writeFileSync(fd, JSON.stringify(list.filter((e) => e.at >= cutoff).slice(-50_000)))
+    writeFileSync(fd, JSON.stringify(value))
     fsyncSync(fd)
   } finally {
     closeSync(fd)
   }
-  renameSync(tmp, path(config))
+  renameSync(tmp, join(config.dir, name))
   try {
     const dir = openSync(config.dir, 'r')
     try { fsyncSync(dir) } finally { closeSync(dir) }

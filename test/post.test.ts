@@ -282,7 +282,7 @@ test('B2: a process killed during the first request - afterwards only the person
   assert.equal(seen.length, 0)
   const yes = person('once')
   await at(c, f, DAYS, yes.approve)
-  assert.match(yes.asked[0]!, /CAREFUL: a call to this address on .* got no clear answer\. It may have been carried out/)
+  assert.match(yes.asked[0]!, /CAREFUL: a call to this site on .* got no clear answer\. It may have been carried out/)
   assert.equal(posts, 1)
 })
 
@@ -317,7 +317,7 @@ test('B2: an address trusted to only answer opens again after two minutes, but a
   let broken = true
   const { f, seen } = api(good, [offer()], () => (broken ? new Response('', { status: 503 }) : undefined))
   await assert.rejects(at(c, f, Date.now()), /HTTP 503/)
-  await assert.rejects(at(c, f, Date.now()), /another call.*a moment ago/)
+  await assert.rejects(at(c, f, Date.now()), /a moment ago got no clear answer.*Tell the user/)
   assert.equal(seen.length, 1)
   broken = false
   assert.equal((await at(c, f, LATER)).how, 'per page')
@@ -343,6 +343,71 @@ test('B2: clear answers leave no mark: many calls in a row, refusals, and a site
   assert.equal(mark(c), undefined)
 })
 
+test('B1: trust is for the address with its query, which can choose what the API does', async () => {
+  const c = cfg()
+  const { f, seen } = api()
+  await tools(c, f, undefined, person('always').approve).call_paid_api.run(call({ url: `${NEW}?action=quote` }))
+  await tools(c, f).call_paid_api.run(call({ url: `${NEW}?action=quote#x` }))
+  const sent = seen.length
+  for (const url of [`${NEW}?action=transfer`, NEW]) assert.match(await failed(tools(c, f).call_paid_api.run(call({ url }))), /new address/, url)
+  assert.match(await failed(tools(cfg({ P2FLUX_TRUSTED_APIS: `${NEW}?action=quote` }), f).call_paid_api.run(call({ url: `${NEW}?action=delete` }))), /new address/)
+  assert.equal(seen.length, sent)
+  // Given with test money, it is not trust with real money.
+  assert.deepEqual(readdirSync(c.dir).filter((n) => n.startsWith('trusted')), ['trusted-apis.test.json'])
+})
+
+test('B1: nothing in the data is invisible in the dialog', async () => {
+  const hidden = [0xfe00, 0xe0100, 0x3164, 0x115f, 0x61c, 0x206a, 0x2800, 0xad, 0x180e, 0xe0041].map((n) => String.fromCodePoint(n)).join('')
+  const p = person(false)
+  await failed(tools(cfg(), api().f, undefined, p.approve).call_paid_api.run(call({ url: NEW, body: JSON.stringify({ a: hidden }) })))
+  const shown = p.asked[0]!.split('The data that is sent: ')[1]!
+  assert.match(shown, /^[\x20-\x7e]+$/)
+  assert.deepEqual(JSON.parse(shown), { a: hidden })
+})
+
+test('B2: another way to write the address is known, and any other address of the site carries the warning', async () => {
+  const c = cfg()
+  const lost = api(() => new Response('', { status: 500 }))
+  await failed(tools(c, lost.f).call_paid_api.run(call()))
+  const u = new URL(API)
+  const same = `https://${u.host}.${u.pathname.replace(/[a-z]/, (x) => `%${x.charCodeAt(0).toString(16)}`)}`
+  assert.match(await failed(tools(c, lost.f, undefined, person('once').approve).call_paid_api.run(call({ url: same }))), /not sent again/)
+  const p = person(false)
+  await failed(tools(c, lost.f, undefined, p.approve).call_paid_api.run(call({ url: `https://${u.host}/${u.pathname}` })))
+  assert.match(p.asked[0]!, /CAREFUL/)
+  assert.equal(lost.seen.length, 2)
+})
+
+test('B2: a call that waited too long does not pay over the one approved meanwhile, nor wipe out its outcome', async () => {
+  const c = cfg()
+  const { f, signed } = api()
+  const later = Date.now() + 3 * 60_000
+  let time = Date.now()
+  // While the person thinks about the budget, a second call is approved and ends without a clear answer.
+  const slow = callPaid(c, NEW, BODY, 700_000n, api(good, [offer({ amount: '600000' })]).f, () => time, async () => {
+    time = later
+    await assert.rejects(callPaid(c, NEW, BODY, 20_000n, api(good, [offer()], () => new Response('', { status: 500 })).f, () => later, undefined, person('once').approve))
+    return true
+  }, person('once').approve)
+  await assert.rejects(slow, /waited too long/)
+  assert.equal(signed(), 0)
+  assert.equal(mark(c), 'unclear')
+})
+
+test('B2: a clock that ran ahead does not lock the address for good', async () => {
+  const c = cfg()
+  await assert.rejects(at(c, api(good, [offer()], () => new Response('', { status: 500 })).f, DAYS, person('once').approve))
+  await assert.rejects(at(c, api().f, Date.now()), /cannot ask/)
+  assert.equal((await at(c, api().f, Date.now(), person('once').approve)).paid, '0.02')
+})
+
+test('B3: a number that cannot be shown exactly is left out with its example', async () => {
+  const dir = (async () => new Response('{"sites":[{"site":"https://a.example","name":"A","description":"","price":"1","samples":[{"title":"t","url":"https://a.example/x","price":"1","method":"POST","example":{"id":9007199254740993},"input_schema":{"maximum":1e400}}]}]}')) as typeof fetch
+  const said = await tools(cfg(), dir).find_paid_content.run({ query: '' })
+  assert.equal(said.match(/left out: a number too large/g)?.length, 2)
+  assert.doesNotMatch(said, /900719|null/)
+})
+
 test('B2: a changed query or fragment is the same address', async () => {
   const c = cfg()
   const { f, seen } = api(() => new Response('', { status: 500 }))
@@ -359,7 +424,7 @@ test('B2: a damaged list of calls stops calls, and is not read as empty', async 
 })
 
 test('B3: examples and schemas are shown exactly, or left out whole', async () => {
-  const values = [{ company: 'ACME   LTD' }, { a: 'line\nbreak\ttab', 'k  k': ' x ' }, { q: '<b>"\\</site_text>' }, { h: 'a\u200b\u202e\u{e0041}\u{1f600}' }, null, 0, '', '  ', [], 1e21, -0.5]
+  const values = [{ company: 'ACME   LTD' }, { a: 'line\nbreak\ttab', 'k  k': ' x ' }, { q: '<b>"\\</site_text>' }, { h: 'a\u200b\u202e\u{e0041}\u{1f600}' }, null, 0, '', '  ', [], 1e15, -0.5]
   const show = async (samples: object[]) => tools(cfg(), (async () => Response.json({ sites: [{ site: 'https://a.example', name: 'A', description: '', price: '0.02', samples: samples.map((s) => ({ title: 't', url: 'https://a.example/x', price: '0.02', method: 'POST', ...s })) }] })) as typeof fetch).find_paid_content.run({ query: '' })
   for (const value of values) {
     const said = await show([{ example: value, input_schema: { const: value } }])

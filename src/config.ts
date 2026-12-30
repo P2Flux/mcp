@@ -2,6 +2,13 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { base, baseSepolia } from 'viem/chains'
 
+/** What a call is known by: the address without its query, so a changed query is not a new address, nor another way
+ *  to write the same one. Never the body. */
+export const addressOf = (url: URL) =>
+  url.origin.replace(/\.(?=(:\d+)?$)/, '') + url.pathname.replace(/%[0-9a-f]{2}/gi, (c) => (/%(2[de]|3\d|[46][1-9a-f]|[57][0-9a]|5f|7e)/i.test(c) ? decodeURIComponent(c) : c.toUpperCase()))
+/** What is trusted: that address WITH its query, which can choose what the API does. */
+export const trustOf = (url: URL) => addressOf(url) + url.search
+
 /** USDC, 6 decimals. Money is integer units everywhere; decimals only at the edges. */
 export const UNITS = 1_000_000n
 export const toUnits = (usd: string): bigint | null => {
@@ -66,7 +73,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
       const url = new URL(raw)
       // Plain http is this computer (see endpoint): test money only, and only because the owner wrote it here.
       if (url.protocol === 'http:' && network !== NETWORKS.test) throw new Error(`P2FLUX_TRUSTED_APIS: "${raw}" can only be used with test money`)
-      return url.origin + url.pathname
+      return trustOf(url)
     }),
     /** The only checkout a budget link may open (add_budget). */
     payUrl: endpoint('P2FLUX_PAY_URL', env.P2FLUX_PAY_URL) ?? network.pay,

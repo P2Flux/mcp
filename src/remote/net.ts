@@ -62,7 +62,7 @@ const MAX_BODY = 2 * 1024 * 1024
 export class NotSent extends Error {}
 
 /** Read one public address: GET, or POST with `post` as its body. `allowLocal` (test money only) also lets http://localhost through. */
-export async function publicFetch(input: string, headers: Record<string, string>, allowLocal = false, resolver: Resolver = resolve, post?: string): Promise<Fetched> {
+export async function publicFetch(input: string, headers: Record<string, string>, allowLocal = false, resolver: Resolver = resolve, post?: string, seconds = 20): Promise<Fetched> {
   let url: URL
   try {
     url = new URL(input)
@@ -80,7 +80,9 @@ export async function publicFetch(input: string, headers: Record<string, string>
   return new Promise((done, fail) => {
     const req = (local ? httpRequest : httpsRequest)(
       {
-        host: url.hostname, servername: url.hostname, port: url.port || (local ? 80 : 443), path: url.pathname + url.search, method: post === undefined ? 'GET' : 'POST', timeout: 15_000, headers,
+        host: url.hostname, servername: url.hostname, port: url.port || (local ? 80 : 443), path: url.pathname + url.search, method: post === undefined ? 'GET' : 'POST', timeout: post === undefined ? 15_000 : seconds * 1000, headers,
+        // Its own connection, straight to the address checked above: no shared one, no proxy that would look the name up again.
+        agent: false,
         lookup: (_h, o, cb) => {
           const family = isIP(address)
           // Node asks for all addresses when it picks a family itself.
@@ -105,10 +107,13 @@ export async function publicFetch(input: string, headers: Record<string, string>
       },
     )
     req.on('timeout', () => req.destroy(new Error('the site did not answer in time')))
-    // A site that sends one byte a second never trips an idle timeout: the whole answer has 20 s.
-    const deadline = setTimeout(() => req.destroy(new Error('the site did not answer in time')), 20_000)
+    // A site that sends one byte a second never trips an idle timeout: the whole answer has its time.
+    const deadline = setTimeout(() => req.destroy(new Error('the site did not answer in time')), seconds * 1000)
     req.on('close', () => clearTimeout(deadline))
-    req.on('error', (e) => fail(new ((e as NodeJS.ErrnoException).code === 'ECONNREFUSED' ? NotSent : Error)(`the site could not be read: ${e.message}`)))
+    // Nothing of the request leaves before the connection stands (for https: with the site's certificate checked).
+    let connected = false
+    req.on('socket', (s) => s.once(local ? 'connect' : 'secureConnect', () => { connected = true }))
+    req.on('error', (e) => fail(new (connected ? Error : NotSent)(`the site could not be read: ${e.message}`)))
     req.end(post)
   })
 }
@@ -116,6 +121,6 @@ export async function publicFetch(input: string, headers: Record<string, string>
 /** `publicFetch` as a fetch, for calls: the address is looked up once, must be public, and is the one connected to. Never redirected. */
 export const callFetch = (allowLocal: boolean, resolver?: Resolver): typeof fetch => async (input, init) => {
   const q = new Request(input, init)
-  const r = await publicFetch(q.url, Object.fromEntries([...(q.headers as unknown as Iterable<[string, string]>)]), allowLocal, resolver, await q.text())
+  const r = await publicFetch(q.url, Object.fromEntries([...(q.headers as unknown as Iterable<[string, string]>)]), allowLocal, resolver, await q.text(), 30)
   return new Response([204, 205, 304].includes(r.status) ? null : r.body, { status: r.status, headers: r.headers })
 }

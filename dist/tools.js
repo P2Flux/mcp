@@ -85,7 +85,11 @@ export function tools(config, f = fetch, ask, approve, callFetch = f) {
                 let room = 20_000; // for all examples and schemas of one answer
                 // Whole and exact, or not at all: half an example, or one with a changed value, would be sent as if it were right.
                 const json = (v) => {
-                    const out = exactJson(JSON.stringify(v));
+                    // A number this program cannot hold is already another one (1e400 is null, 9007199254740993 ends in 2).
+                    let exact = true;
+                    const out = exactJson(JSON.stringify(v, (_k, x) => ((typeof x === 'number' && (!Number.isFinite(x) || (Number.isInteger(x) && !Number.isSafeInteger(x)))) && (exact = false), x)));
+                    if (!exact)
+                        return '(left out: a number too large to show exactly)';
                     if (out.length > 4_000)
                         return '(left out: too long)';
                     if (out.length > room)

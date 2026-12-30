@@ -5,7 +5,7 @@
 New
 - `call_paid_api`: pay for an API that takes JSON by POST, within the same limits as pages. Paid per call in USDC
   (x402 `exact`); no prepaid balance, no other methods.
-- You are asked before data goes to a new address. Addresses you trust are called without asking: tick it in the dialog
+- You are asked before data goes to a new address. Addresses you trust are called without asking (the exact address with its query): tick it in the dialog
   or list them in the new setting `P2FLUX_TRUSTED_APIS`.
 - A call is written down before it leaves (address and time, never the data) and is not sent again while its outcome is
   not known - also after a restart and with two programs on one wallet.
