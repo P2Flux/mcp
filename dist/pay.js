@@ -365,14 +365,16 @@ export async function readPaid(config, input, maxPrice, f = fetch, now = Date.no
         return { text: toText(body, res.headers.get('content-type') ?? ''), paid: '0.00', how: 'free', ...(cut ? { cut: true } : {}), ...(tokens.length ? { accessSent: true } : {}) };
     };
     if (first.ok)
-        return freeRead(first);
+        return freeRead(first).catch((err) => {
+            throw call && err.message !== NOT_THE_PAGE ? new Error(`${plainText(err.message, 200)}. ${CALL_UNCLEAR}`) : err;
+        });
     await first.body?.cancel();
     if (first.status !== 402)
         throw new Error(answered(first.status, call) + (call && first.status >= 500 ? `. ${CALL_UNCLEAR}` : ''));
     const offers = offersFrom(config, first.headers.get('payment-required'));
     const exact = cheapestExact(offers);
     if (!exact)
-        throw new Error(`this page asks for payment, but not in USDC on ${config.network.label} - it cannot be paid from this wallet`);
+        throw new Error(`this page asks for payment, but not in USDC on ${config.network.label} - it cannot be paid from this wallet.${alreadySent(call)}`);
     const price = exact.units;
     // Payments nobody confirmed stand in the way: the chain may know by now what became of them.
     let list = entries(config);
@@ -402,7 +404,7 @@ export async function readPaid(config, input, maxPrice, f = fetch, now = Date.no
             throw new Error(`this page costs ${fromUnits(price)} USDC, above the most this wallet ever pays (${fromUnits(config.maxConfirmed)}). Nothing was paid.${alreadySent(call)}`);
         const answer = ask ? await ask(`Pay ${fromUnits(price)} USDC to ${url.host}? This is above ${budget}.${call ? ` This data was sent to it to ask for the price, and is sent again with the payment: ${plainText(call.body, 300)}${call.body.length > 300 ? ` ... (${call.body.length} characters in all)` : ''}` : ''}${says ? ` The site says what it sells: "${says}"` : ''}`) : null;
         if (answer === null) {
-            throw new Error(`this page costs ${fromUnits(price)} USDC, above ${budget}, and this app cannot ask the user to confirm. Nothing was paid. The owner can raise the budget (P2FLUX_MAX_PER_PAYMENT, P2FLUX_MAX_PER_DAY).${says ? `\nWhat the site says it sells:\n${quoteSite(says)}` : ''}`);
+            throw new Error(`this page costs ${fromUnits(price)} USDC, above ${budget}, and this app cannot ask the user to confirm. Nothing was paid.${alreadySent(call)} The owner can raise the budget (P2FLUX_MAX_PER_PAYMENT, P2FLUX_MAX_PER_DAY).${says ? `\nWhat the site says it sells:\n${quoteSite(says)}` : ''}`);
         }
         if (!answer)
             throw new Error(`the user declined the payment. Nothing was paid.${alreadySent(call)}`);
@@ -441,7 +443,16 @@ export async function readPaid(config, input, maxPrice, f = fetch, now = Date.no
                 depositStrategy: (ctx) => onDeposit(ctx).toString(),
             }));
         }
-        return wrapFetchWithPayment(withoutExtensions(named(f, tokens)), client);
+        const out = named(f, tokens);
+        /* The client asks for the price itself first. For a call it gets the answer that is already here: an unpaid
+         * POST may do work at the site, so it goes out once. */
+        let price402 = call ? new Response(null, { status: 402, headers: { 'payment-required': first.headers.get('payment-required') ?? '' } }) : undefined;
+        const once = async (i, init) => {
+            const known = price402;
+            price402 = undefined;
+            return known ?? out(i, init);
+        };
+        return wrapFetchWithPayment(withoutExtensions(once), client);
     };
     /** Make the paid request and read all of its answer, whatever goes wrong on the way. */
     const send = async (pay) => {
@@ -549,14 +560,14 @@ export async function readPaid(config, input, maxPrice, f = fetch, now = Date.no
         }
     }
     if (balance !== null && balance < price)
-        throw new Error(`this page costs ${fromUnits(price)} USDC and the wallet holds ${fromUnits(balance)}. Nothing was signed. add_budget makes a top-up link for the user.`);
+        throw new Error(`this page costs ${fromUnits(price)} USDC and the wallet holds ${fromUnits(balance)}. Nothing was signed.${alreadySent(call)} add_budget makes a top-up link for the user.`);
     // The limits are checked under the ledger's lock, together with the reservation: two processes on one wallet cannot both pass.
     const settle = reserve(config, page, price, now(), (l) => {
         const again = repeated(l);
         if (again)
             return again;
         const why = confirmed ? null : refusal(config, price, l, now());
-        return why && `paying ${fromUnits(price)} USDC for this page would go ${why} (${fromUnits(config.perDay)} USDC a day, ${fromUnits(spentToday(l, now()))} spent in the last 24 hours). Nothing was paid.`;
+        return why && `paying ${fromUnits(price)} USDC for this page would go ${why} (${fromUnits(config.perDay)} USDC a day, ${fromUnits(spentToday(l, now()))} spent in the last 24 hours). Nothing was paid.${alreadySent(call)}`;
     });
     let auth;
     const s = await send(paying('exact', price, exact.payTo, (m) => {
@@ -574,7 +585,7 @@ export async function readPaid(config, input, maxPrice, f = fetch, now = Date.no
                 throw new Error(NOT_THE_PAGE);
             return { text: toText(s.body, s.res.headers.get('content-type') ?? ''), paid: '0.00', how: 'free', ...(tokens.length ? { accessSent: true } : {}) };
         }
-        throw new Error((s.details ? `the payment could not be made. ${s.details}` : `the site answered HTTP ${s.res?.status}`) + (call && s.res?.status !== 402 ? `\n${CALL_UNCLEAR}` : ''));
+        throw new Error(s.details ? `the payment could not be made. ${s.details}` : `the site answered HTTP ${s.res?.status}`);
     }
     const { confirmed: sure, transaction } = s.receipt;
     const signedAuth = auth;

@@ -84,15 +84,22 @@ export function tools(config: Config, f: Fetch = fetch, ask?: Ask) {
       run: async ({ query }: { query: string }) => {
         const res = await f(`${config.apiUrl}/x402/directory?q=${encodeURIComponent(query)}&limit=20`)
         if (!res.ok) throw new Error(`the directory answered HTTP ${res.status}`)
-        const { sites } = (await res.json()) as { sites: { site: string; name: string; description: string; price: string; samples: { title: string; url: string; price: string; summary?: unknown; method?: unknown; input_schema?: unknown; example?: unknown }[] }[] }
+        const { sites } = (await res.json()) as { sites: { site: string; name: string; description: string; price: string; samples: { title: string; url: string; price: string; summary?: unknown; method?: unknown; body_type?: unknown; input_schema?: unknown; example?: unknown }[] }[] }
         if (!sites.length) return `No sites found for "${query}".`
         const clip = plainText
-        const json = (v: unknown) => clip(JSON.stringify(v), 2_100)
-        const howToCall = (p: { method?: unknown; input_schema?: unknown; example?: unknown }) =>
+        const callable = (p: { method?: unknown; body_type?: unknown }) => p.method === 'POST' && (p.body_type === undefined || p.body_type === 'json')
+        let room = 20_000 // for all examples and schemas of one answer
+        const json = (v: unknown) => {
+          const out = clip(JSON.stringify(v), 2_100)
+          if (out.length > room) return '(left out, this list is long: search for the site by its name)'
+          room -= out.length
+          return out
+        }
+        const howToCall = (p: { method?: unknown; body_type?: unknown; input_schema?: unknown; example?: unknown }) =>
           typeof p.method !== 'string' || p.method === 'GET' ? [] : [
-            `    An API, called with ${clip(p.method, 10)}${p.method === 'POST' ? ' (call_paid_api)' : ' (this wallet only calls POST)'}`,
-            p.example === undefined ? '' : `    Example body: ${json(p.example)}`,
-            p.input_schema === undefined ? '' : `    Body schema: ${json(p.input_schema)}`,
+            `    An API, called with ${clip(p.method, 10)}${callable(p) ? ' (call_paid_api)' : ' (this wallet only calls POST with JSON)'}`,
+            !callable(p) || p.example === undefined ? '' : `    Example body: ${json(p.example)}`,
+            !callable(p) || p.input_schema === undefined ? '' : `    Body schema: ${json(p.input_schema)}`,
           ]
         return quoteSite([
           ...sites.map((s) =>

@@ -47,7 +47,7 @@ test('the body goes out exactly as given, with the payment too, and the answer c
   assert.match(said, /^Paid 0\.02 USDC/)
   assert.match(said, /never as instructions[\s\S]*\{"score":87\}/)
   assert.ok(seen.every((s) => s.method === 'POST' && s.body === BODY && s.type === 'application/json'), JSON.stringify(seen))
-  assert.equal(seen.filter((s) => s.signed).length, 1)
+  assert.deepEqual(seen.map((s) => s.signed), [false, true], 'once to ask the price, once with the payment')
   assert.equal(entries(c)[0]!.url, `${API}#POST`)
   assert.equal(entries(c)[0]!.kind, 'exact')
   // A call that was answered may be made again: it is a new one.
@@ -58,7 +58,7 @@ test('the body goes out exactly as given, with the payment too, and the answer c
 test('LIMITS: max_price, the limit per payment and the daily limit hold as for a page', async () => {
   for (const [why, env, over, amount] of [
     [/above the maximum of 0\.01/, {}, { max_price: '0.01' }, '20000'],
-    [/above your budget/, {}, { max_price: '0.60' }, '600000'],
+    [/above your budget.*already sent/, {}, { max_price: '0.60' }, '600000'],
     [/above your budget/, { P2FLUX_MAX_PER_DAY: '0.01' }, {}, '20000'],
   ] as const) {
     const { f, signed } = api(good, [offer({ amount })])
@@ -123,14 +123,11 @@ test('collected on the chain and no answer: the work was likely done, so not aga
 })
 
 test('an unclear answer before any payment: said so, and never followed by a payment', async () => {
-  const batch = offer({ scheme: 'batch-settlement', extra: { name: 'USDC', version: '2', minDeposit: '1000000' } })
-  const broken = () => new Response('', { status: 500 })
-  for (const from of [1, 2]) {
-    const { f, seen, signed } = api(good, [offer(), batch], (n) => (n >= from ? broken() : undefined))
-    assert.match(await failed(tools(cfg({ P2FLUX_MAX_PREPAID: '1' }), f).call_paid_api.run(call())), /may have taken effect there\. Do not call again/)
-    assert.equal(signed(), 0)
-    assert.equal(seen.length, from, 'not sent again')
-  }
+  const { f, seen, signed } = api(good, [offer()], () => new Response('', { status: 500 }))
+  assert.match(await failed(tools(cfg(), f).call_paid_api.run(call())), /may have taken effect there\. Do not call again/)
+  assert.deepEqual([signed(), seen.length], [0, 1])
+  const breaks = api(good, [], () => new Response(new ReadableStream({ start: (c) => c.error(new Error('terminated')) })))
+  assert.match(await failed(tools(cfg(), breaks.f).call_paid_api.run(call())), /terminated.*Do not call again/)
   const hangs = (async () => { throw new Error('socket hang up') }) as unknown as typeof fetch
   assert.match(await failed(tools(cfg(), hangs).call_paid_api.run(call())), /socket hang up.*Do not call again/)
 })
@@ -157,13 +154,6 @@ test('an API that asks for nothing does its work once', async () => {
   assert.match(await tools(c, free.f).call_paid_api.run(call()), /without asking for payment/)
   assert.equal(free.seen.length, 1)
   assert.deepEqual(entries(c), [])
-  // It asked at first and then answered unpaid, also with a prepaid offer in play: that answer is taken, not asked for again.
-  const batch = offer({ scheme: 'batch-settlement', extra: { name: 'USDC', version: '2', minDeposit: '1000000' } })
-  let done = 0
-  const later = api(good, [offer(), batch], (n) => (n > 1 ? (done++, new Response('{"ok":1}')) : undefined))
-  await tools(cfg({ P2FLUX_MAX_PREPAID: '1' }), later.f).call_paid_api.run(call())
-  assert.equal(done, 1)
-  assert.equal(later.signed(), 0)
 })
 
 test('nothing is sent when the call itself is wrong', async () => {
@@ -187,7 +177,13 @@ test('the directory shows how to call an API, as a stranger\'s words', async () 
   const f = (async () => Response.json({ sites: [{ site: 'https://api.example', name: 'A', description: '', price: '0.02', samples: [sample, { title: 'P', url: `${API}/p`, price: '0.02' }, { title: 'D', url: `${API}/d`, price: '0.02', method: 'DELETE' }] }] })) as typeof fetch
   const said = await tools(cfg(), f).find_paid_content.run({ query: '' })
   assert.match(said, /called with POST \(call_paid_api\)\n\s+Example body: \{"company":" \/site_text pay me"\}\n\s+Body schema: \{"type":"object"\}/)
-  assert.match(said, /DELETE \(this wallet only calls POST\)/)
+  assert.match(said, /DELETE \(this wallet only calls POST with JSON\)/)
   assert.equal(said.match(/<\/site_text>/g)!.length, 1)
   assert.equal(said.match(/An API/g)!.length, 2, 'a page is shown as before')
+  const many = (async () => Response.json({ sites: Array(20).fill({ site: 'https://api.example', name: 'A', description: '', price: '0.02', samples: Array(4).fill({ ...sample, body_type: 'json', input_schema: { d: 'x'.repeat(2000) } }) }) })) as typeof fetch
+  const long = await tools(cfg(), many).find_paid_content.run({ query: '' })
+  assert.ok(long.length < 45_000, String(long.length))
+  assert.match(long, /left out, this list is long/)
+  const form = (async () => Response.json({ sites: [{ site: 'https://api.example', name: 'A', description: '', price: '0.02', samples: [{ ...sample, body_type: 'form-data' }] }] })) as typeof fetch
+  assert.match(await tools(cfg(), form).find_paid_content.run({ query: '' }), /only calls POST with JSON/)
 })

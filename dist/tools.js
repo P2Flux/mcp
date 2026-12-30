@@ -78,11 +78,19 @@ export function tools(config, f = fetch, ask) {
                 if (!sites.length)
                     return `No sites found for "${query}".`;
                 const clip = plainText;
-                const json = (v) => clip(JSON.stringify(v), 2_100);
+                const callable = (p) => p.method === 'POST' && (p.body_type === undefined || p.body_type === 'json');
+                let room = 20_000; // for all examples and schemas of one answer
+                const json = (v) => {
+                    const out = clip(JSON.stringify(v), 2_100);
+                    if (out.length > room)
+                        return '(left out, this list is long: search for the site by its name)';
+                    room -= out.length;
+                    return out;
+                };
                 const howToCall = (p) => typeof p.method !== 'string' || p.method === 'GET' ? [] : [
-                    `    An API, called with ${clip(p.method, 10)}${p.method === 'POST' ? ' (call_paid_api)' : ' (this wallet only calls POST)'}`,
-                    p.example === undefined ? '' : `    Example body: ${json(p.example)}`,
-                    p.input_schema === undefined ? '' : `    Body schema: ${json(p.input_schema)}`,
+                    `    An API, called with ${clip(p.method, 10)}${callable(p) ? ' (call_paid_api)' : ' (this wallet only calls POST with JSON)'}`,
+                    !callable(p) || p.example === undefined ? '' : `    Example body: ${json(p.example)}`,
+                    !callable(p) || p.input_schema === undefined ? '' : `    Body schema: ${json(p.input_schema)}`,
                 ];
                 return quoteSite([
                     ...sites.map((s) => [`- ${clip(s.name, 120)} - ${clip(s.site, 300)} - ${clip(s.price, 12)} USDC per page`, s.description ? `  ${clip(s.description, 300)}` : '', ...s.samples.slice(0, 5).flatMap((p) => [`  * ${clip(p.title, 160)} (${clip(p.price, 12)} USDC): ${clip(p.url, 500)}`, typeof p.summary === 'string' && p.summary.trim() ? `    ${clip(p.summary, 400)}` : '', ...howToCall(p)])]
