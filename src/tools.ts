@@ -138,7 +138,7 @@ export function tools(config: Config, f: Fetch = fetch, ask?: Ask) {
     call_paid_api: {
       description:
         'Call a paid API: sends JSON by POST to an address and pays for the answer in USDC from the wallet. Never pays more than max_price, the limit per payment or the daily limit. Returns the answer and what was paid. ' +
-        'The JSON goes to that site, and a call can have effects there: send only what the user agreed to share, never passwords or keys. If the result is not clear, do not call again; tell the user.',
+        'The JSON goes to that site before anything is paid, and a call can have effects there: send only what the user agreed to share, never passwords or keys. If the result is not clear, do not call again; tell the user.',
       input: {
         url: z.string().max(2048).describe('The API address (https).'),
         body: z.string().max(65_536).describe('The request body as JSON text, e.g. {"company":"ACME"}. find_paid_content shows what an API expects.'),

@@ -126,10 +126,11 @@ export const isUnproven = (e: Entry) => !!e.auth && !e.onChain && e.kind !== 'fa
  * An earlier payment for this page that bought nothing and that the chain has not settled either way: a second
  * one must not be signed beside it. A receipt without the page does not open the way: a site could make one up
  * each time. Nor does a voucher from the prepaid balance: the site may have raised what it was charged.
+ * A call to an API (#POST) stays closed also when the chain shows it was collected: the work was most likely done.
  */
 export const openPaymentFor = (list: Entry[], url: string, now = Date.now()): Entry | undefined =>
   list.find((e) => e.url === url && !e.delivered && inWindow(e, now) &&
-    (isUnproven(e) || e.kind === 'unconfirmed' || (e.kind === 'voucher' && !!e.unconfirmed) || (e.kind === 'reserved' && now - e.at < IN_FLIGHT_MS)))
+    (isUnproven(e) || (e.kind === 'exact' && url.endsWith('#POST')) || e.kind === 'unconfirmed' || (e.kind === 'voucher' && !!e.unconfirmed) || (e.kind === 'reserved' && now - e.at < IN_FLIGHT_MS)))
 
 /** A prepaid deposit at this site that nobody confirmed: another one must not be made beside it. */
 export const openDepositAt = (list: Entry[], host: string, now = Date.now()): boolean =>

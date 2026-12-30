@@ -8,8 +8,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { loadConfig, type Config } from '../src/config.js'
-import { entries, spentToday } from '../src/ledger.js'
-import type { Ask } from '../src/pay.js'
+import { entries, resolve, spentToday } from '../src/ledger.js'
+import { openPaymentNote, purchaseKey, type Ask } from '../src/pay.js'
 import { tools } from '../src/tools.js'
 import { account } from '../src/wallet.js'
 
@@ -72,9 +72,9 @@ test('APPROVAL: above the budget the person is asked, and sees what is sent', as
   const asked: string[] = []
   const say = (yes: boolean): Ask => async (m) => (asked.push(m), yes)
   const no = api(good, [offer({ amount: '600000' })])
-  assert.match(await failed(tools(cfg(), no.f, say(false)).call_paid_api.run(call({ max_price: '1' }))), /declined/)
+  assert.match(await failed(tools(cfg(), no.f, say(false)).call_paid_api.run(call({ max_price: '1' }))), /declined.*already sent/)
   assert.equal(no.signed(), 0)
-  assert.match(asked[0]!, /Pay 0\.6\d* USDC to api\.example\?.*This data is sent to it: \{"company": "ACME", "n":1\}/)
+  assert.match(asked[0]!, /Pay 0\.6\d* USDC to api\.example\?.*This data was sent to it to ask for the price, and is sent again with the payment: \{"company": "ACME", "n":1\}/)
   const yes = api(good, [offer({ amount: '600000' })])
   await tools(cfg(), yes.f, say(true)).call_paid_api.run(call({ max_price: '1' }))
   assert.equal(yes.signed(), 1)
@@ -102,6 +102,44 @@ test('NEVER TWICE: after an unclear result nothing is sent to that address again
     await failed(t.call_paid_api.run(call({ url: `${API}2` })))
     assert.equal(signed(), 2, name)
   }))
+})
+
+test('collected on the chain and no answer: the work was likely done, so not again for 24 hours', async () => {
+  const c = cfg()
+  const { f, seen } = api(() => new Response('', { status: 500 }))
+  await failed(tools(c, f).call_paid_api.run(call()))
+  resolve(c, new Map([[entries(c)[0]!.auth!.nonce, 'collected']]))
+  const sent = seen.length
+  assert.match(await failed(tools(c, f).call_paid_api.run(call())), /was collected.*may have taken effect.*not sent again/s)
+  assert.equal(seen.length, sent)
+  const key = purchaseKey(new URL(API), call())
+  assert.ok(openPaymentNote(entries(c), key))
+  assert.equal(openPaymentNote(entries(c), key, Date.now() + 25 * 3_600_000), null)
+  // Never collected: free to call.
+  const d = cfg()
+  await failed(tools(d, f).call_paid_api.run(call()))
+  resolve(d, new Map([[entries(d)[0]!.auth!.nonce, 'failed']]))
+  assert.equal(openPaymentNote(entries(d), key), null)
+})
+
+test('an unclear answer before any payment: said so, and never followed by a payment', async () => {
+  const batch = offer({ scheme: 'batch-settlement', extra: { name: 'USDC', version: '2', minDeposit: '1000000' } })
+  const broken = () => new Response('', { status: 500 })
+  for (const from of [1, 2]) {
+    const { f, seen, signed } = api(good, [offer(), batch], (n) => (n >= from ? broken() : undefined))
+    assert.match(await failed(tools(cfg({ P2FLUX_MAX_PREPAID: '1' }), f).call_paid_api.run(call())), /may have taken effect there\. Do not call again/)
+    assert.equal(signed(), 0)
+    assert.equal(seen.length, from, 'not sent again')
+  }
+  const hangs = (async () => { throw new Error('socket hang up') }) as unknown as typeof fetch
+  assert.match(await failed(tools(cfg(), hangs).call_paid_api.run(call())), /socket hang up.*Do not call again/)
+})
+
+test('a call is paid one by one, never from a prepaid balance', async () => {
+  const c = cfg({ P2FLUX_MAX_PREPAID: '1' })
+  const { f } = api(good, [offer(), offer({ scheme: 'batch-settlement', extra: { name: 'USDC', version: '2', minDeposit: '1000000' } })])
+  assert.match(await tools(c, f).call_paid_api.run(call()), /\(per page\)/)
+  assert.deepEqual(entries(c).map((e) => e.kind), ['exact'])
 })
 
 test('two calls at the same moment: one signature', async () => {
@@ -133,7 +171,7 @@ test('nothing is sent when the call itself is wrong', async () => {
   const t = tools(cfg(), f)
   assert.match(await failed(t.call_paid_api.run(call({ body: '{company:1}' }))), /not valid JSON/)
   assert.match(await failed(t.call_paid_api.run(call({ body: JSON.stringify('é'.repeat(40_000)) }))), /64 KB/)
-  for (const url of ['http://api.example/', 'https://10.0.0.1/x', 'https://router.local/x', 'https://u:p@api.example/']) await failed(t.call_paid_api.run(call({ url })))
+  for (const url of ['http://api.example/', 'https://10.0.0.1/x', 'https://router.local/x', 'https://router.local./x', 'https://localhost./x', 'https://u:p@api.example/']) await failed(t.call_paid_api.run(call({ url })))
   assert.equal(seen.length, 0)
 })
 
