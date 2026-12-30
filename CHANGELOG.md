@@ -16,6 +16,8 @@ Fixed
   no second payment is signed for the same page beside it.
 - A request for payment is never handed over as the page.
 - Addresses such as `localhost.` are refused like `localhost`.
+- The spending report tells a payment that a site only reported from one that brought no content.
+- The message at the daily limit reads correctly.
 - Updated `ws` and `hono` (security advisories).
 
 Unchanged on purpose

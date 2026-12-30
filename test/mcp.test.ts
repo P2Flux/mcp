@@ -167,7 +167,7 @@ test('REFUSED WITHOUT PAYING: above max_price, above the limit per payment, abov
   const calls: string[] = []
   const at = (amount: string) => site({ accepts: [offer({ amount })] }, calls)
   await assert.rejects(readPaid(c, 'https://news.example/a', 40_000n, at('50000')), /above the maximum of 0.04/)
-  await assert.rejects(readPaid(c, 'https://news.example/a', null, at('100001')), /above your budget is 0.10 USDC per payment.*cannot ask the user/)
+  await assert.rejects(readPaid(c, 'https://news.example/a', null, at('100001')), /above your budget: 0.10 USDC per payment and .* USDC a day .*\. This app cannot ask the user/)
   reserve(c, 'https://news.example/earlier', 160_000n)([{ at: Date.now(), url: 'https://news.example/earlier', units: '160000', kind: 'exact' }])
   await assert.rejects(readPaid(c, 'https://news.example/a', null, at('50000')), /0.20 USDC a day.*cannot ask the user/)
   await assert.rejects(readPaid(c, 'https://news.example/a', null, site({ accepts: [offer({ network: 'eip155:8453' })] }, calls)), /cannot be paid from this wallet/)
@@ -307,7 +307,7 @@ test('BUDGET: inside it pays; above it the person is asked - declined pays nothi
   const say = (answer: boolean) => async (m: string) => (asked.push(m), answer)
 
   await assert.rejects(readPaid(c, 'https://tips.example/p', null, shop('9000000'), Date.now, say(false)), /declined/)
-  assert.match(asked[0]!, /Pay 9.00 USDC to tips.example\? This is above your budget .*30 days of picks by A/)
+  assert.match(asked[0]!, /Pay 9.00 USDC to tips.example\? This is above your budget: .*30 days of picks by A/)
   assert.equal(calls.includes('PAID'), false, 'declined: nothing signed')
 
   const r = await readPaid(c, 'https://tips.example/p', null, shop('9000000'), Date.now, say(true))

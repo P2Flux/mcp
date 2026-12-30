@@ -179,7 +179,7 @@ test('EXPIRY ALONE RELEASES NOTHING: only a finalized block at or after it, in w
   assert.deepEqual(kinds(c), ['exact', 'failed'])
   assert.match(report, /Confirmed on the chain: 0\.40 USDC\. Confirmed by the site only: 0\.00 USDC\. Signed but not confirmed: 0\.00 USDC\. Failed \(no money moved\): 0\.40 USDC\./)
   assert.match(report, /payment FAILED: never collected, no money moved {2}https:\/\/shop\.example\/b/)
-  assert.match(report, /paid, confirmed on the chain {2}https:\/\/shop\.example\/a/)
+  assert.match(report, /paid, confirmed on the chain, but the content did not come {2}https:\/\/shop\.example\/a/)
   assert.equal(spentToday(entries(c)), 400_000n)
   await failed(readPaid(c, 'https://shop.example/b', null, f))
   assert.equal(held.length, 3, 'proven dead: the page may be paid for again')
@@ -451,4 +451,48 @@ test('a reservation settled from the chain by one process is not counted twice w
     settle([{ at: Date.now(), url: 'https://shop.example/a', units: '400000', kind: 'exact' }])
     assert.equal(spentToday(entries(c)), 400_000n)
   })
+})
+
+test('BALANCE: empty or too small - nothing is signed; exactly enough - paid; chain not reachable - paid, within the same limits', async () => {
+  const { url, state } = await chain()
+  const price = 400_000n
+  const at = (n: number) => `https://shop.example/p${n}`
+  const offer = { ...required().accepts[0], amount: price.toString() }
+  for (const [balance, says] of [[0n, 'holds 0.00'], [price - 1n, 'holds 0.399999']] as const) {
+    state.balance = balance
+    const c = cfg({ P2FLUX_RPC_URL: url })
+    const { f, held } = shop(page(good), [offer])
+    const said = await failed(readPaid(c, at(0), null, f))
+    assert.match(said, /Nothing was signed.*add_budget/)
+    assert.ok(said.includes(says), said)
+    assert.equal(held.length, 0)
+    assert.deepEqual(entries(c), [], 'and nothing counts against the limits')
+  }
+  state.balance = price
+  const enough = shop(page(good), [offer])
+  assert.equal((await readPaid(cfg({ P2FLUX_RPC_URL: url }), at(0), null, enough.f)).paid, '0.40')
+  assert.equal(enough.held.length, 1)
+
+  // Not known what the wallet holds: the policy is to go on. The site cannot collect what is not there, and the limits hold.
+  state.down = true
+  const c = cfg({ P2FLUX_RPC_URL: url })
+  const empty = shop(page(undefined, 402, '{}'), [offer])
+  for (let n = 1; n <= 4; n++) await failed(readPaid(c, at(n), null, empty.f))
+  assert.equal(empty.held.length, 2, 'the daily limit of 1 USDC stops the third payment of 0.40')
+  assert.equal(spentToday(entries(c)), 2n * price)
+  // The chain is back, the time to collect is over: the two never happened, and the limit is free again.
+  state.down = false
+  state.time = Number(empty.held[1]!.validBefore) + 1
+  await reconcile(c)
+  assert.deepEqual(kinds(c), ['failed', 'failed'])
+  assert.equal(spentToday(entries(c)), 0n)
+})
+
+test('WORDING: a site that reports a payment and sends no content is not listed like a page that came', async () => {
+  const c = cfg()
+  await failed(readPaid(c, 'https://shop.example/none', null, shop(page(good, 402, '{}')).f))
+  await readPaid(c, 'https://shop.example/came', null, shop(page(good)).f)
+  const report = await tools(c, fetch).spending_report.run()
+  assert.match(report, /paid, reported as paid by the site, but the content did not come {2}https:\/\/shop\.example\/none/)
+  assert.match(report, /paid, reported as paid by the site {2}https:\/\/shop\.example\/came/)
 })

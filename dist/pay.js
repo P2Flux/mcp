@@ -397,12 +397,12 @@ export async function readPaid(config, input, maxPrice, f = fetch, now = Date.no
     let confirmed = false;
     if (overBudget) {
         const says = offerText(first.headers.get('payment-required'));
-        const budget = `your budget is ${fromUnits(config.perPayment)} USDC per payment and ${fromUnits(config.perDay)} USDC a day (${fromUnits(spent)} spent in the last 24 hours, unconfirmed payments included)`;
+        const budget = `${fromUnits(config.perPayment)} USDC per payment and ${fromUnits(config.perDay)} USDC a day (${fromUnits(spent)} spent in the last 24 hours, unconfirmed payments included)`;
         if (price > config.maxConfirmed)
             throw new Error(`this page costs ${fromUnits(price)} USDC, above the most this wallet ever pays (${fromUnits(config.maxConfirmed)}). Nothing was paid.${alreadySent(call)}`);
-        const answer = ask ? await ask(`Pay ${fromUnits(price)} USDC to ${url.host}? This is above ${budget}.${says ? ` The site says what it sells: "${says}"` : ''}`) : null;
+        const answer = ask ? await ask(`Pay ${fromUnits(price)} USDC to ${url.host}? This is above your budget: ${budget}.${says ? ` The site says what it sells: "${says}"` : ''}`) : null;
         if (answer === null) {
-            throw new Error(`this page costs ${fromUnits(price)} USDC, above ${budget}, and this app cannot ask the user to confirm. Nothing was paid.${alreadySent(call)} The owner can raise the budget (P2FLUX_MAX_PER_PAYMENT, P2FLUX_MAX_PER_DAY).${says ? `\nWhat the site says it sells:\n${quoteSite(says)}` : ''}`);
+            throw new Error(`this page costs ${fromUnits(price)} USDC, above your budget: ${budget}. This app cannot ask the user to confirm. Nothing was paid.${alreadySent(call)} The owner can raise the budget (P2FLUX_MAX_PER_PAYMENT, P2FLUX_MAX_PER_DAY).${says ? `\nWhat the site says it sells:\n${quoteSite(says)}` : ''}`);
         }
         if (!answer)
             throw new Error(`the user declined the payment. Nothing was paid.${alreadySent(call)}`);

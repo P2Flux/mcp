@@ -228,7 +228,7 @@ export function tools(config: Config, f: Fetch = fetch, ask?: Ask, approve?: App
           const what = e.deposit || e.kind === 'deposit' ? 'prepaid deposit' : 'payment'
           switch (e.kind) {
             case 'exact':
-            case 'deposit': return `${e.kind === 'exact' ? 'paid' : what}, ${e.onChain ? 'confirmed on the chain' : e.transaction ? 'confirmed by the site' : 'no receipt recorded'}`
+            case 'deposit': return `${e.kind === 'exact' ? 'paid' : what}, ${e.onChain ? 'confirmed on the chain' : e.transaction ? 'reported as paid by the site' : 'no receipt recorded'}${e.kind === 'exact' && e.auth && !e.delivered ? ', but the content did not come' : ''}`
             case 'voucher': return e.unconfirmed ? 'signed from prepaid balance, the page did not come' : 'from prepaid balance'
             case 'refund': return 'prepaid balance returned to the wallet'
             case 'failed': return `${what} FAILED: never collected, no money moved`
