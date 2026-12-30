@@ -50,6 +50,8 @@ Smithery and on Glama.
 ## What it does, and does not
 
 - Pays pages that ask with HTTP 402 (the x402 standard) in USDC on Base. Nothing else.
+- Calls paid APIs too (`call_paid_api`): sends JSON by POST within the same limits, and never sends a call
+  again while it is not known what became of the last one at that address.
 - Checks the price against your limits **before** signing, and signs exactly that price. A site that
   changes the price between the check and the payment gets nothing.
 - When a page has several offers, takes the cheapest one this wallet can sign.

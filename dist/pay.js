@@ -200,7 +200,16 @@ async function readBody(res) {
 }
 /** Access tokens this site gave earlier go back to it, and only to it (always over https, see checkedUrl). */
 const tokenHeader = (tokens) => (tokens.length ? { 'p2flux-access-token': tokens.join(', ') } : {});
-const plain = (f, url, tokens = []) => f(url, { headers: { 'user-agent': USER_AGENT, accept: 'text/html,application/json;q=0.9,*/*;q=0.5', ...tokenHeader(tokens) }, redirect: 'error', signal: AbortSignal.timeout(30_000) });
+const MAX_CALL = 65_536;
+/** The request the site gets, with or without a payment. The body goes with both: that is how x402 pays for a POST. */
+const requestOf = (call) => (call ? { method: 'POST', body: call.body, headers: { 'content-type': 'application/json', accept: 'application/json' } } : {});
+/**
+ * What a purchase is written down as: the address without its #fragment, which no site sees. Calls to an API are
+ * told apart from reading a page there, but not from each other: while one that brought nothing is open, a body
+ * changed a little must not buy a second one.
+ */
+export const purchaseKey = (url, call) => url.href.split('#')[0] + (call ? '#POST' : '');
+const plain = (f, url, tokens = [], call) => f(url, { ...requestOf(call), headers: { 'user-agent': USER_AGENT, accept: 'text/html,application/json;q=0.9,*/*;q=0.5', ...requestOf(call).headers, ...tokenHeader(tokens) }, redirect: 'error', signal: AbortSignal.timeout(30_000) });
 /** Every request that carries a signed payment: never redirected (a payment must not follow a site
  *  elsewhere), and a whole answer within 30 s. */
 const named = (f, tokens = []) => ((i, init) => {
@@ -222,13 +231,24 @@ export function offerText(header) {
         return undefined;
     }
 }
+const answered = (status, call) => `the site answered HTTP ${status}${status === 405 && !call ? '. This address is not a page; if it is an API that takes JSON by POST, call_paid_api calls it' : ''}`;
+function checkCall({ body }) {
+    if (Buffer.byteLength(body) > MAX_CALL)
+        throw new Error('the body is longer than 64 KB. Nothing was sent.');
+    try {
+        JSON.parse(body);
+    }
+    catch {
+        throw new Error('the body is not valid JSON. Nothing was sent.');
+    }
+}
 /** What a URL costs. Pays nothing. */
 export async function checkPrice(config, input, f = fetch) {
     const url = checkedUrl(config, input);
     const res = await plain(f, url, accessTokens(config, url.host));
     if (!res.ok && res.status !== 402) {
         await res.body?.cancel();
-        throw new Error(`the site answered HTTP ${res.status}`);
+        throw new Error(answered(res.status));
     }
     if (res.ok) {
         const { text: body, cut } = await readBody(res);
@@ -318,12 +338,21 @@ export function depositFor(ctx, maxPrepaid, leftToday) {
 /** The prepaid offer, if any: a site may ask less from a prepaid balance (P2Flux: sub-cent prices),
  * never more than per page - a dearer one is ignored. */
 const prepaidOffer = (offers, perPage) => offers.find((o) => o.scheme === 'batch-settlement' && o.units <= perPage);
-export async function readPaid(config, input, maxPrice, f = fetch, now = Date.now, ask) {
+export async function readPaid(config, input, maxPrice, f = fetch, now = Date.now, ask, call) {
     const url = checkedUrl(config, input);
-    // The page as the site sees it: a #fragment is not sent, and must not make one page look like two.
-    const page = url.href.split('#')[0];
+    if (call)
+        checkCall(call);
+    const page = purchaseKey(url, call);
     const tokens = accessTokens(config, url.host, now());
-    const first = await plain(f, url, tokens);
+    /* An unpaid POST may do its work at once where nothing is asked for, so while an earlier call here is open
+     * nothing at all is sent. (A page is still looked at: it may be free by now.) */
+    if (call && openPaymentFor(entries(config), page, now())) {
+        await reconcile(config);
+        const note = openPaymentNote(entries(config), page, now());
+        if (note)
+            throw new Error(`${note} The call was not sent again.`);
+    }
+    const first = await plain(f, url, tokens, call);
     const freeRead = async (res) => {
         const { text: body, cut } = await readBody(res);
         if (asksForPayment(body, res.headers.get('payment-required')))
@@ -334,7 +363,7 @@ export async function readPaid(config, input, maxPrice, f = fetch, now = Date.no
         return freeRead(first);
     await first.body?.cancel();
     if (first.status !== 402)
-        throw new Error(`the site answered HTTP ${first.status}`);
+        throw new Error(answered(first.status, call));
     const offers = offersFrom(config, first.headers.get('payment-required'));
     const exact = cheapestExact(offers);
     if (!exact)
@@ -366,7 +395,7 @@ export async function readPaid(config, input, maxPrice, f = fetch, now = Date.no
         const budget = `your budget is ${fromUnits(config.perPayment)} USDC per payment and ${fromUnits(config.perDay)} USDC a day (${fromUnits(spent)} spent in the last 24 hours, unconfirmed payments included)`;
         if (price > config.maxConfirmed)
             throw new Error(`this page costs ${fromUnits(price)} USDC, above the most this wallet ever pays (${fromUnits(config.maxConfirmed)}). Nothing was paid.`);
-        const answer = ask ? await ask(`Pay ${fromUnits(price)} USDC to ${url.host}? This is above ${budget}.${says ? ` The site says what it sells: "${says}"` : ''}`) : null;
+        const answer = ask ? await ask(`Pay ${fromUnits(price)} USDC to ${url.host}? This is above ${budget}.${call ? ` This data is sent to it: ${plainText(call.body, 300)}${call.body.length > 300 ? ` ... (${call.body.length} characters in all)` : ''}` : ''}${says ? ` The site says what it sells: "${says}"` : ''}`) : null;
         if (answer === null) {
             throw new Error(`this page costs ${fromUnits(price)} USDC, above ${budget}, and this app cannot ask the user to confirm. Nothing was paid. The owner can raise the budget (P2FLUX_MAX_PER_PAYMENT, P2FLUX_MAX_PER_DAY).${says ? `\nWhat the site says it sells:\n${quoteSite(says)}` : ''}`);
         }
@@ -415,7 +444,7 @@ export async function readPaid(config, input, maxPrice, f = fetch, now = Date.no
         let body = '';
         let failure;
         try {
-            res = await pay(url);
+            res = await pay(url, requestOf(call));
             body = await bodyOf(res);
         }
         catch (err) {
@@ -429,6 +458,12 @@ export async function readPaid(config, input, maxPrice, f = fetch, now = Date.no
         // The library's message can quote the site's 402 (its JSON, an abort reason): fenced, like refund errors.
         const details = failure === undefined ? '' : `Details, which may quote the site:\n${quoteSite(plainText(failure, 300))}`;
         return { res, body, receipt, delivered, got, reason, details };
+    };
+    /** The answer to a request that carried no payment. */
+    const unpaid = (s) => {
+        if (asksForPayment(s.body, s.res.headers.get('payment-required')))
+            throw new Error(NOT_THE_PAGE);
+        return { text: toText(s.body, s.res.headers.get('content-type') ?? ''), paid: '0.00', how: 'free', ...(tokens.length ? { accessSent: true } : {}) };
     };
     /** Said when a signed payment bought nothing and was not confirmed. Never "nothing was paid": that would invite a second payment. */
     const notConfirmed = (s, units, auth, what = 'A payment') => new Error(`${s.got}. ${what} of ${fromUnits(units)} USDC was SIGNED AND SENT to it and is NOT CONFIRMED: the site may still collect it, so it counts against the daily limit.` +
@@ -490,8 +525,12 @@ export async function readPaid(config, input, maxPrice, f = fetch, now = Date.no
         // Only then: a record with a balance also knows what was spent of it, which the chain does not know yet.
         if (staleChannel && ((deposit?.auth && !s.receipt.confirmed) || (await channels.get(staleChannel).catch(() => undefined))?.balance === '0'))
             await channels.delete(staleChannel).catch(() => { });
-        if (!signed)
+        if (!signed) {
             record(() => deposit?.settle([]));
+            // It answered without a payment after all: that is the answer. Asked again, an API would do its work twice.
+            if (call && s.res?.ok && !s.details)
+                return unpaid(s);
+        }
         else {
             const outcome = [];
             if (deposit) {
@@ -533,11 +572,8 @@ export async function readPaid(config, input, maxPrice, f = fetch, now = Date.no
     if (!auth) {
         // Not signed, so nothing can be collected - whatever the site says. Only this releases the money.
         record(() => settle([]));
-        if (s.res?.ok && !s.details) {
-            if (asksForPayment(s.body, s.res.headers.get('payment-required')))
-                throw new Error(NOT_THE_PAGE);
-            return { text: toText(s.body, s.res.headers.get('content-type') ?? ''), paid: '0.00', how: 'free', ...(tokens.length ? { accessSent: true } : {}) };
-        }
+        if (s.res?.ok && !s.details)
+            return unpaid(s);
         throw new Error(s.details ? `the payment could not be made. ${s.details}` : `the site answered HTTP ${s.res?.status}`);
     }
     const { confirmed: sure, transaction } = s.receipt;
@@ -561,8 +597,9 @@ function authorizationIn(config, m, type, atMost, to) {
     return { network: config.network.caip, from, nonce, validBefore: until };
 }
 /** What to say about a page with an earlier payment that bought nothing and is not settled - also when the page is free or too dear now. */
-export function openPaymentNote(list, url, now = Date.now()) {
-    const e = openPaymentFor(list, url.split('#')[0], now);
+/** `page`: a purchaseKey. */
+export function openPaymentNote(list, page, now = Date.now()) {
+    const e = openPaymentFor(list, page, now);
     if (!e)
         return null;
     const amount = `${fromUnits(BigInt(e.units))} USDC`;
@@ -580,7 +617,15 @@ export async function withdrawPrepaid(config, input, f = fetch, now = Date.now) 
     const url = checkedUrl(config, input);
     const signer = toClientEvmSigner(account(config), chainClient(config));
     const scheme = new BatchSettlementEvmScheme(signer, { storage: new FileClientChannelStorage({ directory: join(config.dir, 'channels') }) });
-    const signedFetch = named(f);
+    /* The refund is asked for at an address that asks for payment. One that was only ever called by POST does so
+     * only there; it gets an empty call, which it answers with its price and then with the refund. */
+    const list = entries(config);
+    const onlyCalled = list.some((e) => e.url === purchaseKey(url, { body: '' })) && !list.some((e) => e.url === purchaseKey(url));
+    const signedFetch = !onlyCalled ? named(f) : (i, init) => {
+        const headers = new Headers(init?.headers);
+        headers.set('content-type', 'application/json');
+        return named(f)(i, { ...init, method: 'POST', body: '{}', headers });
+    };
     let settled;
     try {
         settled = (await scheme.refund(url.toString(), { fetch: signedFetch }));

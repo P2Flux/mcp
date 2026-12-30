@@ -1,7 +1,7 @@
 import { z } from 'zod'
 import { fromUnits, toUnits, type Config } from './config.js'
 import { activeAccess, entries, spentToday, type Entry } from './ledger.js'
-import { checkPrice, openPaymentNote, plainText, quoteSite, readPaid, UNTRUSTED, withdrawPrepaid, type Ask } from './pay.js'
+import { checkPrice, openPaymentNote, plainText, purchaseKey, quoteSite, readPaid, UNTRUSTED, withdrawPrepaid, type Ask, type Read } from './pay.js'
 import { account, reconcile, usdcBalance, walletExists } from './wallet.js'
 
 /**
@@ -35,6 +35,19 @@ const funding = (config: Config, address: string) =>
     : `This is TEST mode (${config.network.label}): no real money. Get free test USDC at https://faucet.circle.com - choose "Base Sepolia" and paste ${address}.`
 
 export function tools(config: Config, f: Fetch = fetch, ask?: Ask) {
+  /** What the assistant is told: what was paid first, then the site's text, fenced off as a stranger's. */
+  const told = (r: Read, url: string, call?: { body: string }) => {
+    const earlier = r.how === 'free' ? openPaymentNote(entries(config), purchaseKey(new URL(url), call)) : null
+    const receipt =
+      (r.how === 'free'
+        ? r.accessSent ? 'Read without paying (an access token this site gave earlier was sent with the request).' : r.cut ? 'Read without paying. The answer was longer than 2 MB and was cut off, so it is not certain that this is the page.' : earlier ? 'Read without paying now.' : call ? 'The site answered without asking for payment.' : 'This page was free.'
+        : `${r.unconfirmed && !r.deposited ? 'Signed' : 'Paid'} ${r.paid} USDC (${r.how})${r.deposited ? `; ${r.deposited} USDC was put into the prepaid balance for this site first` : ''}.` +
+          (r.unconfirmed ? ' The site gave the page but did not confirm the payment; it counts as spent, and spending_report shows later what the chain says.' : '') +
+          (r.transaction ? ` Transaction: ${config.network.explorer}/tx/${r.transaction}` : '')) +
+      (r.accessUntil ? ` This payment also bought access to this site until ${r.accessUntil}; later pages there are read without paying.` : '') +
+      (earlier ? ` Note: ${earlier}` : '')
+    return [receipt, UNTRUSTED, '---', r.text].join('\n')
+  }
   return {
     wallet_setup: {
       description: 'Create the P2Flux wallet on this computer (if there is none) and show its address and how to add money. Run this first.',
@@ -66,17 +79,24 @@ export function tools(config: Config, f: Fetch = fetch, ask?: Ask) {
       },
     },
     find_paid_content: {
-      description: 'Search the P2Flux directory for websites that sell content to AI agents. Returns site names, what they offer and the price per page. Costs nothing.',
+      description: 'Search the P2Flux directory for websites that sell content or API calls to AI agents. Returns site names, what they offer, the price, and how to call an API. Costs nothing.',
       input: { query: z.string().max(100).describe('Words to look for, e.g. "soup recipes". Empty lists the newest sites.') },
       run: async ({ query }: { query: string }) => {
         const res = await f(`${config.apiUrl}/x402/directory?q=${encodeURIComponent(query)}&limit=20`)
         if (!res.ok) throw new Error(`the directory answered HTTP ${res.status}`)
-        const { sites } = (await res.json()) as { sites: { site: string; name: string; description: string; price: string; samples: { title: string; url: string; price: string; summary?: unknown }[] }[] }
+        const { sites } = (await res.json()) as { sites: { site: string; name: string; description: string; price: string; samples: { title: string; url: string; price: string; summary?: unknown; method?: unknown; input_schema?: unknown; example?: unknown }[] }[] }
         if (!sites.length) return `No sites found for "${query}".`
         const clip = plainText
+        const json = (v: unknown) => clip(JSON.stringify(v), 2_100)
+        const howToCall = (p: { method?: unknown; input_schema?: unknown; example?: unknown }) =>
+          typeof p.method !== 'string' || p.method === 'GET' ? [] : [
+            `    An API, called with ${clip(p.method, 10)}${p.method === 'POST' ? ' (call_paid_api)' : ' (this wallet only calls POST)'}`,
+            p.example === undefined ? '' : `    Example body: ${json(p.example)}`,
+            p.input_schema === undefined ? '' : `    Body schema: ${json(p.input_schema)}`,
+          ]
         return quoteSite([
           ...sites.map((s) =>
-            [`- ${clip(s.name, 120)} - ${clip(s.site, 300)} - ${clip(s.price, 12)} USDC per page`, s.description ? `  ${clip(s.description, 300)}` : '', ...s.samples.slice(0, 5).flatMap((p) => [`  * ${clip(p.title, 160)} (${clip(p.price, 12)} USDC): ${clip(p.url, 500)}`, typeof p.summary === 'string' && p.summary.trim() ? `    ${clip(p.summary, 400)}` : ''])]
+            [`- ${clip(s.name, 120)} - ${clip(s.site, 300)} - ${clip(s.price, 12)} USDC per page`, s.description ? `  ${clip(s.description, 300)}` : '', ...s.samples.slice(0, 5).flatMap((p) => [`  * ${clip(p.title, 160)} (${clip(p.price, 12)} USDC): ${clip(p.url, 500)}`, typeof p.summary === 'string' && p.summary.trim() ? `    ${clip(p.summary, 400)}` : '', ...howToCall(p)])]
               .filter(Boolean)
               .join('\n'),
           ),
@@ -88,7 +108,7 @@ export function tools(config: Config, f: Fetch = fetch, ask?: Ask) {
       input: { url: z.string().max(2048).describe('The page address (https).') },
       run: async ({ url }: { url: string }) => {
         const p = await checkPrice(config, url, f)
-        const earlier = openPaymentNote(entries(config), new URL(url).href)
+        const earlier = openPaymentNote(entries(config), purchaseKey(new URL(url)))
         if (p.free && p.cut) return `The site asked for no payment in the first 2 MB of its answer; the rest was not read, so this is not certain.${earlier ? ` Note: ${earlier}` : ''}`
         if (p.free) return `${earlier ? `This page can be read without paying now. Note: ${earlier}` : 'This page is free to read.'}`
         return (
@@ -112,17 +132,23 @@ export function tools(config: Config, f: Fetch = fetch, ask?: Ask) {
       run: async ({ url, max_price }: { url: string; max_price?: string }) => {
         const max = max_price === undefined || max_price === '' ? null : toUnits(max_price)
         if (max_price && max === null) throw new Error(`max_price "${max_price}" is not an amount like 0.10`)
-        const r = await readPaid(config, url, max, f, Date.now, ask)
-        const earlier = r.how === 'free' ? openPaymentNote(entries(config), new URL(url).href) : null
-        const receipt =
-          (r.how === 'free'
-            ? r.accessSent ? 'Read without paying (an access token this site gave earlier was sent with the request).' : r.cut ? 'Read without paying. The answer was longer than 2 MB and was cut off, so it is not certain that this is the page.' : earlier ? 'Read without paying now.' : 'This page was free.'
-            : `${r.unconfirmed && !r.deposited ? 'Signed' : 'Paid'} ${r.paid} USDC (${r.how})${r.deposited ? `; ${r.deposited} USDC was put into the prepaid balance for this site first` : ''}.` +
-              (r.unconfirmed ? ' The site gave the page but did not confirm the payment; it counts as spent, and spending_report shows later what the chain says.' : '') +
-              (r.transaction ? ` Transaction: ${config.network.explorer}/tx/${r.transaction}` : '')) +
-          (r.accessUntil ? ` This payment also bought access to this site until ${r.accessUntil}; later pages there are read without paying.` : '') +
-          (earlier ? ` Note: ${earlier}` : '')
-        return [receipt, UNTRUSTED, '---', r.text].join('\n')
+        return told(await readPaid(config, url, max, f, Date.now, ask), url)
+      },
+    },
+    call_paid_api: {
+      description:
+        'Call a paid API: sends JSON by POST to an address and pays for the answer in USDC from the wallet. Never pays more than max_price, the limit per payment or the daily limit. Returns the answer and what was paid. ' +
+        'The JSON goes to that site, and a call can have effects there: send only what the user agreed to share, never passwords or keys. If the result is not clear, do not call again; tell the user.',
+      input: {
+        url: z.string().max(2048).describe('The API address (https).'),
+        body: z.string().max(65_536).describe('The request body as JSON text, e.g. {"company":"ACME"}. find_paid_content shows what an API expects.'),
+        max_price: z.string().max(12).describe('The most to pay for this call, in USDC, e.g. "0.02".'),
+      },
+      run: async ({ url, body, max_price }: { url: string; body: string; max_price: string }) => {
+        const max = toUnits(max_price)
+        if (max === null) throw new Error(`max_price "${max_price}" is not an amount like 0.10`)
+        const call = { body }
+        return told(await readPaid(config, url, max, f, Date.now, ask, call), url, call)
       },
     },
     withdraw_prepaid: {
