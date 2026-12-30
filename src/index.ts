@@ -2,6 +2,8 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { loadConfig } from './config.js'
+import type { Approve } from './calls.js'
+import { callFetch } from './remote/net.js'
 import { tools } from './tools.js'
 
 /**
@@ -18,7 +20,7 @@ if (process.argv[2] === 'export-key') {
   process.exit(0)
 }
 
-const server = new McpServer({ name: 'p2flux', version: '0.4.1' })
+const server = new McpServer({ name: 'p2flux', version: '0.5.0' })
 
 /* Above the budget the person is asked in their own app (MCP elicitation) - a dialog the assistant
  * cannot answer for them. An app that cannot show one gets null: the payment is refused, as before. */
@@ -31,7 +33,26 @@ const ask = async (message: string): Promise<boolean | null> => {
   return r.action === 'accept' && (r.content as { pay?: unknown } | undefined)?.pay === true
 }
 
-for (const [name, tool] of Object.entries(tools(config, fetch, ask))) {
+/* Sending data to an API is its own question, asked before anything leaves and answered by the person only. */
+const approve: Approve = async (message) => {
+  if (!server.server.getClientCapabilities()?.elicitation) return null
+  const r = await server.server.elicitInput({
+    message,
+    requestedSchema: {
+      type: 'object',
+      properties: {
+        send: { type: 'boolean', title: 'Send this data', default: false },
+        trust: { type: 'boolean', title: 'Do not ask again for this address', description: 'Only for an API that just answers questions and changes nothing.', default: false },
+      },
+      required: ['send'],
+    },
+  })
+  const said = r.content as { send?: unknown; trust?: unknown } | undefined
+  return r.action === 'accept' && said?.send === true ? (said.trust === true ? 'always' : 'once') : false
+}
+
+const calls = callFetch(config.network.chain.testnet === true)
+for (const [name, tool] of Object.entries(tools(config, fetch, ask, approve, calls))) {
   server.registerTool(name, { description: tool.description, inputSchema: tool.input }, (async (args: Record<string, unknown>) => {
     try {
       return { content: [{ type: 'text' as const, text: await (tool.run as (a: never) => Promise<string>)(args as never) }] }

@@ -1,4 +1,5 @@
-import { isPublicAddress } from './remote/net.js';
+import { addressOf, authorize, begin } from './calls.js';
+import { isPublicAddress, NotSent } from './remote/net.js';
 import { join } from 'node:path';
 import { x402Client, wrapFetchWithPayment } from '@x402/fetch';
 import { ExactEvmScheme, toClientEvmSigner } from '@x402/evm';
@@ -206,12 +207,8 @@ const CALL_UNCLEAR = 'Nothing was paid, but the call reached out to the site and
 const alreadySent = (call) => (call ? ' The data was already sent to the site, to ask for the price.' : '');
 /** The request the site gets, with or without a payment. The body goes with both: that is how x402 pays for a POST. */
 const requestOf = (call) => (call ? { method: 'POST', body: call.body, headers: { 'content-type': 'application/json', accept: 'application/json' } } : {});
-/**
- * What a purchase is written down as: the address without its #fragment, which no site sees. Calls to an API are
- * told apart from reading a page there, but not from each other: while one that brought nothing is open, a body
- * changed a little must not buy a second one.
- */
-export const purchaseKey = (url, call) => url.href.split('#')[0] + (call ? '#POST' : '');
+/** What a purchase is written down as: a page without its #fragment, which no site sees; a call by its address (see addressOf). */
+export const purchaseKey = (url, call = false) => (call ? `${addressOf(url)}#POST` : url.href.split('#')[0]);
 const plain = (f, url, tokens = [], call) => f(url, { ...requestOf(call), headers: { 'user-agent': USER_AGENT, accept: 'text/html,application/json;q=0.9,*/*;q=0.5', ...requestOf(call).headers, ...tokenHeader(tokens) }, redirect: 'error', signal: AbortSignal.timeout(30_000) });
 /** Every request that carries a signed payment: never redirected (a payment must not follow a site
  *  elsewhere), and a whole answer within 30 s. */
@@ -235,7 +232,7 @@ export function offerText(header) {
     }
 }
 const answered = (status, call) => `the site answered HTTP ${status}${(status === 405 || status === 404) && !call ? '. This address is not a page; if it is an API that takes JSON by POST, call_paid_api calls it' : ''}`;
-function checkCall({ body }) {
+function checkBody(body) {
     if (Buffer.byteLength(body) > MAX_CALL)
         throw new Error('the body is longer than 64 KB. Nothing was sent.');
     try {
@@ -343,20 +340,12 @@ export function depositFor(ctx, maxPrepaid, leftToday) {
 const prepaidOffer = (offers, perPage) => offers.find((o) => o.scheme === 'batch-settlement' && o.units <= perPage);
 export async function readPaid(config, input, maxPrice, f = fetch, now = Date.now, ask, call) {
     const url = checkedUrl(config, input);
-    if (call)
-        checkCall(call);
-    const page = purchaseKey(url, call);
+    const page = purchaseKey(url, !!call);
     const tokens = accessTokens(config, url.host, now());
-    /* An unpaid POST may do its work at once where nothing is asked for, so while an earlier call here is open
-     * nothing at all is sent. (A page is still looked at: it may be free by now.) */
-    if (call && openPaymentFor(entries(config), page, now())) {
-        await reconcile(config);
-        const note = openPaymentNote(entries(config), page, now());
-        if (note)
-            throw new Error(`${note} The call was not sent again.`);
-    }
     const first = await plain(f, url, tokens, call).catch((err) => {
-        throw call ? new Error(`${plainText(err.message, 200)}. ${CALL_UNCLEAR}`) : err;
+        if (err instanceof NotSent)
+            call?.guard.answered();
+        throw call && !(err instanceof NotSent) ? new Error(`${plainText(err.message, 200)}. ${CALL_UNCLEAR}`) : err;
     });
     const freeRead = async (res) => {
         const { text: body, cut } = await readBody(res);
@@ -364,13 +353,22 @@ export async function readPaid(config, input, maxPrice, f = fetch, now = Date.no
             throw new Error(NOT_THE_PAGE);
         return { text: toText(body, res.headers.get('content-type') ?? ''), paid: '0.00', how: 'free', ...(cut ? { cut: true } : {}), ...(tokens.length ? { accessSent: true } : {}) };
     };
-    if (first.ok)
-        return freeRead(first).catch((err) => {
+    if (first.ok) {
+        const free = await freeRead(first).catch((err) => {
+            if (err.message === NOT_THE_PAGE)
+                call?.guard.answered();
             throw call && err.message !== NOT_THE_PAGE ? new Error(`${plainText(err.message, 200)}. ${CALL_UNCLEAR}`) : err;
         });
+        call?.guard.answered();
+        return free;
+    }
     await first.body?.cancel();
+    // A refusal (4xx) is a clear answer. A timeout, an error or a redirect is not: the work may be done.
+    const clear = first.status >= 400 && first.status < 500 && first.status !== 408;
+    if (clear)
+        call?.guard.answered();
     if (first.status !== 402)
-        throw new Error(answered(first.status, call) + (call && first.status >= 500 ? `. ${CALL_UNCLEAR}` : ''));
+        throw new Error(answered(first.status, call) + (call && !clear ? `. ${CALL_UNCLEAR}` : ''));
     const offers = offersFrom(config, first.headers.get('payment-required'));
     const exact = cheapestExact(offers);
     if (!exact)
@@ -402,7 +400,7 @@ export async function readPaid(config, input, maxPrice, f = fetch, now = Date.no
         const budget = `your budget is ${fromUnits(config.perPayment)} USDC per payment and ${fromUnits(config.perDay)} USDC a day (${fromUnits(spent)} spent in the last 24 hours, unconfirmed payments included)`;
         if (price > config.maxConfirmed)
             throw new Error(`this page costs ${fromUnits(price)} USDC, above the most this wallet ever pays (${fromUnits(config.maxConfirmed)}). Nothing was paid.${alreadySent(call)}`);
-        const answer = ask ? await ask(`Pay ${fromUnits(price)} USDC to ${url.host}? This is above ${budget}.${call ? ` This data was sent to it to ask for the price, and is sent again with the payment: ${plainText(call.body, 300)}${call.body.length > 300 ? ` ... (${call.body.length} characters in all)` : ''}` : ''}${says ? ` The site says what it sells: "${says}"` : ''}`) : null;
+        const answer = ask ? await ask(`Pay ${fromUnits(price)} USDC to ${url.host}? This is above ${budget}.${says ? ` The site says what it sells: "${says}"` : ''}`) : null;
         if (answer === null) {
             throw new Error(`this page costs ${fromUnits(price)} USDC, above ${budget}, and this app cannot ask the user to confirm. Nothing was paid.${alreadySent(call)} The owner can raise the budget (P2FLUX_MAX_PER_PAYMENT, P2FLUX_MAX_PER_DAY).${says ? `\nWhat the site says it sells:\n${quoteSite(says)}` : ''}`);
         }
@@ -450,7 +448,10 @@ export async function readPaid(config, input, maxPrice, f = fetch, now = Date.no
         const once = async (i, init) => {
             const known = price402;
             price402 = undefined;
-            return known ?? out(i, init);
+            if (known)
+                return known;
+            call?.guard.sending(); // the second request, with the payment
+            return out(i, init);
         };
         return wrapFetchWithPayment(withoutExtensions(once), client);
     };
@@ -590,12 +591,41 @@ export async function readPaid(config, input, maxPrice, f = fetch, now = Date.no
     const { confirmed: sure, transaction } = s.receipt;
     const signedAuth = auth;
     record(() => settle([{ at: now(), url: page, units: price.toString(), kind: sure ? 'exact' : 'unconfirmed', auth: signedAuth, ...(transaction ? { transaction } : {}), ...(s.delivered ? { delivered: true } : {}) }]));
+    if (s.delivered)
+        call?.guard.answered();
     if (!s.delivered) {
         if (!sure)
             throw notConfirmed(s, price, auth);
         throw paidForNothing(s, price);
     }
     return { text: toText(s.body, s.res.headers.get('content-type') ?? ''), paid: fromUnits(price), how: 'per page', ...(sure ? {} : { unconfirmed: true }), ...(transaction ? { transaction } : {}), ...accessOf(s.res) };
+}
+/** Call an API that is paid (or free): asked for first, written down before it leaves, paid like a page. */
+export async function callPaid(config, input, body, maxPrice, f, now = Date.now, ask, approve) {
+    const url = checkedUrl(config, input);
+    checkBody(body);
+    const page = purchaseKey(url, true);
+    // Money first: while an earlier payment here is open, there is nothing to ask the person.
+    if (openPaymentFor(entries(config), page, now())) {
+        await reconcile(config);
+        const note = openPaymentNote(entries(config), page, now());
+        if (note)
+            throw new Error(`${note} The call was not sent again.`);
+    }
+    const how = await authorize(config, url, body, maxPrice, approve, now());
+    const mark = begin(config, addressOf(url), how, now);
+    let clear = false;
+    const guard = { sending: () => { clear = false; mark.sending(); }, answered: () => { clear = true; } };
+    try {
+        return await readPaid(config, input, maxPrice, f, now, ask, { body, guard });
+    }
+    finally {
+        // A mark that cannot be changed now stays: the next call is then asked about, which is the safe side.
+        try {
+            clear ? mark.answered() : mark.unclear();
+        }
+        catch { /* stays */ }
+    }
 }
 /** The USDC authorization about to be signed - or an error, when it is not exactly the one that was decided. */
 function authorizationIn(config, m, type, atMost, to) {
@@ -617,7 +647,7 @@ export function openPaymentNote(list, page, now = Date.now()) {
     if (e.kind === 'voucher')
         return `${amount} for this page was signed from the prepaid balance earlier and the page did not come; the site may take it from there. The page is not tried again for 24 hours.`;
     if (e.onChain)
-        return `${amount} was collected for an earlier call to this address and no answer came. The call may have taken effect, so it is not made again for 24 hours; tell the user.`;
+        return `${amount} was collected for an earlier call to this address and no answer came. The call may have taken effect; tell the user.`;
     return `an earlier payment of ${amount} for this page is not settled yet: ${e.kind === 'exact' || e.kind === 'deposit' ? 'the site says it collected it, gave no page, and the chain has not shown it yet' : 'the site may still collect it'}. ${e.auth || e.kind === 'reserved' ? whenKnown(e.auth) : 'It is held against the page for 24 hours.'}`;
 }
 const whenKnown = (auth) => auth ? `The signature expires at ${new Date(auth.validBefore * 1000).toISOString().slice(0, 16).replace('T', ' ')} UTC; about half an hour after that, spending_report can tell from the chain whether the money was collected.` : 'Try again in a few minutes.';

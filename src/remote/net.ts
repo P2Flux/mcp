@@ -58,26 +58,29 @@ const resolve: Resolver = async (host) => (await lookup(host, { all: true })).ma
 
 const MAX_BODY = 2 * 1024 * 1024
 
-/** GET one public address. `allowLocal` (test money only) also lets http://localhost through. */
-export async function publicFetch(input: string, headers: Record<string, string>, allowLocal = false, resolver: Resolver = resolve): Promise<Fetched> {
+/** Refused before a connection was made: nothing reached the site. */
+export class NotSent extends Error {}
+
+/** Read one public address: GET, or POST with `post` as its body. `allowLocal` (test money only) also lets http://localhost through. */
+export async function publicFetch(input: string, headers: Record<string, string>, allowLocal = false, resolver: Resolver = resolve, post?: string): Promise<Fetched> {
   let url: URL
   try {
     url = new URL(input)
   } catch {
-    throw new Error(`"${input.slice(0, 200)}" is not a web address`)
+    throw new NotSent(`"${input.slice(0, 200)}" is not a web address`)
   }
   const local = allowLocal && url.protocol === 'http:' && (url.hostname === 'localhost' || url.hostname === '127.0.0.1')
-  if (url.protocol !== 'https:' && !local) throw new Error('only https addresses can be read')
-  if (url.username || url.password) throw new Error('addresses with a user name or password are not read')
-  if (!local && url.port && url.port !== '443') throw new Error('only the standard https port is read')
+  if (url.protocol !== 'https:' && !local) throw new NotSent('only https addresses can be read')
+  if (url.username || url.password) throw new NotSent('addresses with a user name or password are not read')
+  if (!local && url.port && url.port !== '443') throw new NotSent('only the standard https port is read')
   const addresses = local ? ['127.0.0.1'] : await resolver(url.hostname).catch(() => [] as string[])
-  if (!addresses.length || (!local && !addresses.every(isPublicAddress))) throw new Error('that address is not a public website')
+  if (!addresses.length || (!local && !addresses.every(isPublicAddress))) throw new NotSent('that address is not a public website')
   const address = addresses[0]!
 
   return new Promise((done, fail) => {
     const req = (local ? httpRequest : httpsRequest)(
       {
-        host: url.hostname, servername: url.hostname, port: url.port || (local ? 80 : 443), path: url.pathname + url.search, method: 'GET', timeout: 15_000, headers,
+        host: url.hostname, servername: url.hostname, port: url.port || (local ? 80 : 443), path: url.pathname + url.search, method: post === undefined ? 'GET' : 'POST', timeout: 15_000, headers,
         lookup: (_h, o, cb) => {
           const family = isIP(address)
           // Node asks for all addresses when it picks a family itself.
@@ -105,7 +108,14 @@ export async function publicFetch(input: string, headers: Record<string, string>
     // A site that sends one byte a second never trips an idle timeout: the whole answer has 20 s.
     const deadline = setTimeout(() => req.destroy(new Error('the site did not answer in time')), 20_000)
     req.on('close', () => clearTimeout(deadline))
-    req.on('error', (e) => fail(new Error(`the site could not be read: ${e.message}`)))
-    req.end()
+    req.on('error', (e) => fail(new ((e as NodeJS.ErrnoException).code === 'ECONNREFUSED' ? NotSent : Error)(`the site could not be read: ${e.message}`)))
+    req.end(post)
   })
+}
+
+/** `publicFetch` as a fetch, for calls: the address is looked up once, must be public, and is the one connected to. Never redirected. */
+export const callFetch = (allowLocal: boolean, resolver?: Resolver): typeof fetch => async (input, init) => {
+  const q = new Request(input, init)
+  const r = await publicFetch(q.url, Object.fromEntries([...(q.headers as unknown as Iterable<[string, string]>)]), allowLocal, resolver, await q.text())
+  return new Response([204, 205, 304].includes(r.status) ? null : r.body, { status: r.status, headers: r.headers })
 }

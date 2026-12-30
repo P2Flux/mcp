@@ -1,7 +1,8 @@
 import { z } from 'zod';
 import { fromUnits, toUnits } from './config.js';
 import { activeAccess, entries, spentToday } from './ledger.js';
-import { checkPrice, openPaymentNote, plainText, purchaseKey, quoteSite, readPaid, UNTRUSTED, withdrawPrepaid } from './pay.js';
+import { exactJson } from './calls.js';
+import { callPaid, checkPrice, MAX_TEXT, openPaymentNote, plainText, purchaseKey, quoteSite, readPaid, UNTRUSTED, withdrawPrepaid } from './pay.js';
 import { account, reconcile, usdcBalance, walletExists } from './wallet.js';
 /** Budget links: subscription links start at 1 USDC; 500 keeps a hot wallet a pocket, not a safe. */
 const BUDGET_MIN = 1000000n;
@@ -24,9 +25,10 @@ const limits = (config) => `Limits: ${fromUnits(config.perPayment)} USDC per pay
 const funding = (config, address) => config.network.caip === 'eip155:8453'
     ? `To add money: send USDC on the Base network to ${address} (in the Coinbase app: Send, choose USDC, choose the Base network, paste the address). Send a small amount - this wallet is for small payments, like cash in a pocket. Or use add_budget: a link the user signs once, from their own wallet, once or every month.`
     : `This is TEST mode (${config.network.label}): no real money. Get free test USDC at https://faucet.circle.com - choose "Base Sepolia" and paste ${address}.`;
-export function tools(config, f = fetch, ask) {
+/** `callFetch`: what calls to APIs go through (the server's own checks where the address leads). */
+export function tools(config, f = fetch, ask, approve, callFetch = f) {
     /** What the assistant is told: what was paid first, then the site's text, fenced off as a stranger's. */
-    const told = (r, url, call) => {
+    const told = (r, url, call = false) => {
         const earlier = r.how === 'free' ? openPaymentNote(entries(config), purchaseKey(new URL(url), call)) : null;
         const receipt = (r.how === 'free'
             ? r.accessSent ? 'Read without paying (an access token this site gave earlier was sent with the request).' : r.cut ? 'Read without paying. The answer was longer than 2 MB and was cut off, so it is not certain that this is the page.' : earlier ? 'Read without paying now.' : call ? 'The site answered without asking for payment.' : 'This page was free.'
@@ -34,7 +36,8 @@ export function tools(config, f = fetch, ask) {
                 (r.unconfirmed ? ' The site gave the page but did not confirm the payment; it counts as spent, and spending_report shows later what the chain says.' : '') +
                 (r.transaction ? ` Transaction: ${config.network.explorer}/tx/${r.transaction}` : '')) +
             (r.accessUntil ? ` This payment also bought access to this site until ${r.accessUntil}; later pages there are read without paying.` : '') +
-            (earlier ? ` Note: ${earlier}` : '');
+            (earlier ? ` Note: ${earlier}` : '') +
+            (call && r.text.length >= MAX_TEXT ? ` The answer is longer than ${MAX_TEXT} characters: only its start is below, so it is not complete JSON.` : '');
         return [receipt, UNTRUSTED, '---', r.text].join('\n');
     };
     return {
@@ -80,8 +83,11 @@ export function tools(config, f = fetch, ask) {
                 const clip = plainText;
                 const callable = (p) => p.method === 'POST' && (p.body_type === undefined || p.body_type === 'json');
                 let room = 20_000; // for all examples and schemas of one answer
+                // Whole and exact, or not at all: half an example, or one with a changed value, would be sent as if it were right.
                 const json = (v) => {
-                    const out = clip(JSON.stringify(v), 2_100);
+                    const out = exactJson(JSON.stringify(v));
+                    if (out.length > 4_000)
+                        return '(left out: too long)';
                     if (out.length > room)
                         return '(left out, this list is long: search for the site by its name)';
                     room -= out.length;
@@ -134,7 +140,8 @@ export function tools(config, f = fetch, ask) {
         },
         call_paid_api: {
             description: 'Call a paid API: sends JSON by POST to an address and pays for the answer in USDC from the wallet. Never pays more than max_price, the limit per payment or the daily limit. Returns the answer and what was paid. ' +
-                'The JSON goes to that site before anything is paid, and a call can have effects there: send only what the user agreed to share, never passwords or keys. If the result is not clear, do not call again; tell the user.',
+                'The JSON goes to that site before anything is paid, and a call can have effects there: send only what the user agreed to share, never passwords or keys. ' +
+                'The user is asked before data goes to an address they do not trust yet; only they can trust one. If the result is not clear, do not call again; tell the user.',
             input: {
                 url: z.string().max(2048).describe('The API address (https).'),
                 body: z.string().max(65_536).describe('The request body as JSON text, e.g. {"company":"ACME"}. find_paid_content shows what an API expects.'),
@@ -144,8 +151,7 @@ export function tools(config, f = fetch, ask) {
                 const max = toUnits(max_price);
                 if (max === null)
                     throw new Error(`max_price "${max_price}" is not an amount like 0.10`);
-                const call = { body };
-                return told(await readPaid(config, url, max, f, Date.now, ask, call), url, call);
+                return told(await callPaid(config, url, body, max, callFetch, Date.now, ask, approve), url, true);
             },
         },
         withdraw_prepaid: {
@@ -231,7 +237,7 @@ export function tools(config, f = fetch, ask) {
                 return [
                     `Confirmed on the chain: ${sum((e) => !!e.onChain)} USDC. Confirmed by the site only: ${sum((e) => (e.kind === 'exact' || e.kind === 'deposit') && !e.onChain && !!e.transaction)} USDC. Signed but not confirmed: ${sum((e) => e.kind === 'reserved' || e.kind === 'unconfirmed' || ((e.kind === 'exact' || e.kind === 'deposit') && !e.onChain && !e.transaction))} USDC. Failed (no money moved): ${sum((e) => e.kind === 'failed')} USDC.`,
                     `Counted against the daily limit, last 24 hours: ${fromUnits(spentToday(list))} USDC (confirmed and not confirmed).`,
-                    ...list.slice(-50).reverse().map((e) => `${new Date(e.at).toISOString().slice(0, 16).replace('T', ' ')}  ${fromUnits(BigInt(e.units))} USDC  ${label(e)}  ${e.url}`),
+                    ...list.slice(-50).reverse().map((e) => `${new Date(e.at).toISOString().slice(0, 16).replace('T', ' ')}  ${fromUnits(BigInt(e.units))} USDC  ${label(e)}  ${e.url.replace(/#POST$/, ' (POST)')}`),
                 ].join('\n');
             },
         },

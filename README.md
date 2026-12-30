@@ -33,6 +33,7 @@ claude mcp add p2flux -e P2FLUX_NETWORK=live -- npx -y @p2flux/mcp
 | `P2FLUX_MAX_PER_PAYMENT` | `0.50` | most for one page |
 | `P2FLUX_MAX_PER_DAY` | `5` | most in 24 hours |
 | `P2FLUX_MAX_PREPAID` | `1` | most to put aside at one site; `0` = pay every page on its own |
+| `P2FLUX_TRUSTED_APIS` | none | addresses of APIs that are called without asking you each time (see Paid APIs) |
 | `P2FLUX_MAX_CONFIRMED` | `1000` | most for one payment you confirm in a dialog (see below) |
 | `P2FLUX_MCP_DIR` | `~/.p2flux-mcp` | where the wallet, the spending log and access tokens are kept |
 | `P2FLUX_API_URL` | P2Flux API of the network | another P2Flux API (https, or http://localhost) |
@@ -50,9 +51,7 @@ Smithery and on Glama.
 ## What it does, and does not
 
 - Pays pages that ask with HTTP 402 (the x402 standard) in USDC on Base. Nothing else.
-- Calls paid APIs too (`call_paid_api`): sends JSON by POST within the same limits, paid per call. The
-  data goes to the site first without a payment, to learn the price. Once a call was paid and no answer
-  came, nothing is sent to that address again for 24 hours, unless the chain shows it was never collected.
+- Calls paid APIs too (`call_paid_api`): JSON by POST, within the same limits, paid per call. See below.
 - Checks the price against your limits **before** signing, and signs exactly that price. A site that
   changes the price between the check and the payment gets nothing.
 - When a page has several offers, takes the cheapest one this wallet can sign.
@@ -83,6 +82,27 @@ Smithery and on Glama.
   elsewhere, run `npx -p @p2flux/mcp p2flux-mcp export-key` in a terminal yourself.
 - ChatGPT and the claude.ai website cannot run a program on your computer. For them there is the
   remote server below: no wallet is kept anywhere; you approve each payment in your own browser wallet.
+
+## Paid APIs
+
+`call_paid_api` sends JSON to an address and pays for the answer. x402 gives the price only in answer to the request
+itself, so the data reaches the site before anything is paid. Therefore:
+
+- **You are asked first.** Before data goes to a new address, your app shows the address, the exact data and the most
+  the call may pay. Approve once, or tick *Do not ask again for this address*.
+- **Trust only APIs that just answer questions.** A trusted address (exactly that one, not the whole site) is called
+  without asking, within your limits. You can also list addresses in `P2FLUX_TRUSTED_APIS`, separated by spaces. An app
+  that cannot ask you calls only listed addresses. Sites, the directory and the assistant cannot add any. To take one
+  back, remove it from the setting and from `trusted-apis.json` in `P2FLUX_MCP_DIR`.
+- **A call is not repeated by itself.** It is written down in `calls.json` before it leaves (the address and the time,
+  never the data). After a call without a clear answer, a trusted address opens again after two minutes; any other only
+  when you approve the next call, with a warning that the last one may have been carried out. After a payment that
+  brought no answer, nothing more is paid to that address for at least 24 hours, unless the chain shows that it was
+  never collected.
+- This cannot promise that a site carries out a call exactly once. Only the site can do that.
+- A program on your own computer (`http://localhost`) is called only with test money and only when listed in
+  `P2FLUX_TRUSTED_APIS`.
+- Not from a prepaid balance, and only POST with JSON.
 
 ## Development
 

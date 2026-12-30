@@ -60,6 +60,14 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
     maxPrepaid: (env.P2FLUX_MAX_PREPAID ?? '').trim() === '0' ? 0n : limit('P2FLUX_MAX_PREPAID', '1', '100'),
     rpcUrl: endpoint('P2FLUX_RPC_URL', env.P2FLUX_RPC_URL) ?? undefined,
     apiUrl: endpoint('P2FLUX_API_URL', env.P2FLUX_API_URL) ?? network.api,
+    /** Addresses of APIs the owner trusts: called without asking each time (call_paid_api), within the limits. */
+    trustedApis: (env.P2FLUX_TRUSTED_APIS ?? '').split(/[\s,]+/).filter(Boolean).map((raw) => {
+      endpoint('P2FLUX_TRUSTED_APIS', raw)
+      const url = new URL(raw)
+      // Plain http is this computer (see endpoint): test money only, and only because the owner wrote it here.
+      if (url.protocol === 'http:' && network !== NETWORKS.test) throw new Error(`P2FLUX_TRUSTED_APIS: "${raw}" can only be used with test money`)
+      return url.origin + url.pathname
+    }),
     /** The only checkout a budget link may open (add_budget). */
     payUrl: endpoint('P2FLUX_PAY_URL', env.P2FLUX_PAY_URL) ?? network.pay,
   }

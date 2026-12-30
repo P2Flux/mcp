@@ -14,7 +14,7 @@ const DAY_MS = 86_400_000;
 /* Two servers on one wallet (two assistants on one machine) must not read, add and write the log at
  * once: each takes this lock first. A lock older than ten seconds belongs to a process that died. */
 const LOCK_STALE_MS = 10_000;
-function withLock(config, fn) {
+export function withLock(config, fn) {
     mkdirSync(config.dir, { recursive: true, mode: 0o700 });
     const lock = `${path(config)}.lock`;
     const deadline = Date.now() + 5_000;
